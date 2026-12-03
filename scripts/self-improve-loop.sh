@@ -210,12 +210,16 @@ for cat, stats in sc["categories"].items():
 
 lines.extend([
     "",
+    "## Shipped Recursive Loops",
+    "",
+    "- **Cycle 1:** Upgraded deterministic cleanup (`local-cleanup.mjs` synced to `universal/` & `windows/`), hardened Electron `safeStorage` + Swift Keychain + `<transcript>` isolation.",
+    "- **Cycle 2:** Shipped localhost Ollama / LM Studio OpenAI-compatible provider across `mac/`, `windows/`, and `universal/`, direct BYOK polish (NVIDIA, OpenAI, Gemini, Grok) on Windows & macOS, and expanded `evals/cases.json` to 62 cases (spoken CLI `--flags`, self-repairs, multilingual fillers).",
+    "",
     "## Prioritized Next Recursive Loops",
     "",
-    "1. **Cycle 2 — Localhost Ollama / LM Studio BYOK Provider (High Impact):** Add `http://127.0.0.1:11434` / `localhost` opt-in local LLM endpoint across `mac/`, `windows/`, and `universal/` with dedicated `polish-bench.mjs` cases for streaming JSON parsing and localhost SSRF protection.",
-    "2. **Cycle 3 — Spoken Code & CLI Dictation Grammar (Developer Growth):** Expand `evals/cases.json` to 50+ cases covering spoken symbols (\"slash\", \"dash dash\", snake_case, camelCase, flags) and benchmark deterministic normalization rules.",
-    "3. **Cycle 4 — Windows Highlight-to-Speak & Safe Storage Parity:** Bring macOS `SelectionMonitor` + SAPI/`/api/v1/tts` parity to `windows/src/main.js` guarded by `test/security.test.mjs`.",
-    "4. **Cycle 5 — Multi-Language Filler Lexicons & Whisper.cpp WER Gate:** Add non-English filler dictionaries (ES, FR, DE, PT) and an optional audio WER fixture runner when `whisper-cli` is present in CI.",
+    "1. **Cycle 3 — Windows Highlight-to-Speak (`Ctrl+Shift+R`):** Bring macOS `SelectionMonitor` + SAPI / `/api/v1/tts` parity to `windows/src/main.js` guarded by `test/security.test.mjs` (#9).",
+    "2. **Cycle 4 — Custom Vocabulary Sync & Whisper.cpp WER Gate:** Share personal terminology lists across `mac/`, `windows/`, and `universal/`, plus optional audio WER fixture checks when `whisper-cli` is present in CI (#8).",
+    "3. **Cycle 5 — macOS Spoken Editing Commands & Packaging:** Add `FlowDictate` -> `Dictaste` TCC-safe bundle migration, Homebrew Cask formula, and signed Windows/Winget packaging (#10, #11, #13).",
     "",
 ])
 

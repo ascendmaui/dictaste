@@ -2,12 +2,16 @@
 
 Rough priorities, not promises. Items marked **help wanted** are good places to contribute. Open an issue before starting anything large.
 
+## Recently Completed (Cycle 2)
+
+- **Local / OpenAI-compatible localhost preset** (Ollama `http://127.0.0.1:11434/v1`, LM Studio `http://127.0.0.1:1234/v1`) across `mac/`, `windows/`, and `universal/` with strict loopback-only URL validation.
+- **Full BYOK LLM parity on Windows & macOS**: direct **NVIDIA NIM**, **OpenAI**, **Google Gemini**, and **xAI Grok** dictation polish (plus OS `safeStorage` / Keychain protection).
+- **62-case polish & safety benchmark (`evals/`)**: spoken `--flags`, `actually wait` / `sorry i meant` repairs, multilingual fillers (`euh`, `ähm`, `ehm`), and hardened `<transcript>` breakout sanitization synced across all clients.
+
 ## Now (next 1–2 releases)
 
 - **Signed Windows installer.** Code-sign the NSIS installer and zip so SmartScreen stops warning. Publish via Winget. *(help wanted: Winget manifest)*
 - **Homebrew Cask** for `dictaste` pointing at the notarized Universal DMG. *(help wanted)*
-- **Local / OpenAI-compatible endpoint preset** (Ollama, LM Studio, llama.cpp server) for fully offline polish. *(help wanted)*
-- **Better local cleanup.** Keep improving `evals/local-cleanup.mjs` against `evals/cases.json`, then port the rules to Swift and the Windows client so offline mode matches across platforms.
 - **Rename internal `FlowDictate` target and `com.johnmatveyev.*` bundle id** to `com.dictaste.*` with a TCC-safe migration path.
 
 ## Next

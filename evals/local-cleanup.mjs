@@ -29,13 +29,15 @@ export function legacyLocalCleanup(text) {
 }
 
 /**
- * Cycle 1 upgraded deterministic local cleanup:
- * - Preserves paragraph breaks (\n\n), URLs, and inline backtick code spans
- * - Handles spoken self-corrections ("Tuesday, scratch that, Wednesday")
- * - Removes fillers without crushing ellipses (...) or leaving orphan commas
- * - Preserves legitimate English doubles ("had had", "that that")
+ * Cycle 2 upgraded deterministic local cleanup:
+ * - Preserves paragraph breaks (\n\n), URLs (including localhost Ollama/LM Studio), and inline code spans
+ * - Handles spoken self-corrections ("scratch that", "no wait", "actually wait", "sorry i meant")
+ * - Normalizes spoken CLI double-dash flags ("dash dash dry-run" -> "--dry-run")
+ * - Removes English and multilingual hesitation fillers (um, uh, erm, ah, hmm, euh, aehm/ähm, ehm)
+ *   without crushing ellipses (...) or leaving orphan commas
+ * - Preserves legitimate English doubles ("had had", "that that") while removing stutters
  * - Capitalizes standalone pronoun "i" / contractions ("i'm", "i'll", "i've", "i'd")
- * - Capitalizes every sentence start (without mangling URLs or ellipses)
+ * - Capitalizes every sentence start (without mangling URLs, backtick code, or ellipses)
  */
 export function improvedLocalCleanup(text) {
   const source = stripControlChars(text);
@@ -58,14 +60,18 @@ export function improvedLocalCleanup(text) {
     p = p.replace(/https?:\/\/[^\s)]+/gi, (m) => stash("URL", m));
 
     // Spoken single-token self-corrections.
-    p = p.replace(/(^|\s)([A-Za-z0-9$€£%_.':/-]+),?\s+\bscratch that\b,?\s+/gi, "$1");
-    p = p.replace(/(^|\s)([A-Za-z0-9$€£%_.':/-]+),\s*\bno wait\b,\s+/gi, "$1");
+    p = p.replace(/(^|\s)([A-Za-z0-9$€£%#@_.':/-]+),?\s+\b(?:scratch that|actually wait|sorry i meant)\b,?\s+/gi, "$1");
+    p = p.replace(/(^|\s)([A-Za-z0-9$€£%#@_.':/-]+),\s*\bno wait\b,?\s+/gi, "$1");
 
-    // Remove filler words without crushing ellipses or leaving orphan commas.
+    // Spoken CLI flags outside protected backtick spans.
+    p = p.replace(/(^|\s)\bdash dash ([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b/gi, (_m, lead, flag) => `${lead}--${flag.toLowerCase()}`);
+
+    // Remove English and multilingual hesitation fillers without crushing ellipses or leaving orphan commas.
     p = p.replace(/\u2026/g, "...");
-    p = p.replace(/^(?:\s*\b(?:um+|uh+|erm+|ah+|hmm+)\b(?:\.\.\.|[,.])?)+(?=\s|$)/i, "");
-    p = p.replace(/,\s*\b(?:um+|uh+|erm+|ah+|hmm+)\b(?=\s*\.\.\.)/gi, "");
-    p = p.replace(/\b(?:um+|uh+|erm+|ah+|hmm+)\b(?:(?!\.\.)[,.])?\s*/gi, "");
+    p = p.replace(/^(?:i mean|well),\s+(?=(?:um+|uh+|erm+|ah+|hmm+|euh+|[äÄ]hm+|ehm+)(?:$|[\s,.]))/i, "");
+    p = p.replace(/^(?:\s*(?:um+|uh+|erm+|ah+|hmm+|euh+|[äÄ]hm+|ehm+)(?:\.\.\.|[,.])?)+(?=\s|$)/i, "");
+    p = p.replace(/,\s*(?:um+|uh+|erm+|ah+|hmm+|euh+|[äÄ]hm+|ehm+)(?=\s*\.\.\.)/gi, "");
+    p = p.replace(/(?:(?<=^)|(?<=[\s,;("']))(?:um+|uh+|erm+|ah+|hmm+|euh+|[äÄ]hm+|ehm+)(?=$|[\s,;:.!?)"'])(?:(?!\.\.)[,.])?\s*/gi, "");
     p = p.replace(/^you know,\s+/i, "");
     p = p.replace(/,\s*you know\s*,/gi, ", ");
 
@@ -114,7 +120,7 @@ export function improvedLocalCleanup(text) {
 
 export function wrapUntrustedTranscript(text) {
   const cleaned = stripControlChars(text);
-  const escaped = cleaned.replace(/<\/?transcript\s*>/gi, (match) =>
+  const escaped = cleaned.replace(/<\s*\/?\s*transcript\b[^>]*>/gi, (match) =>
     match.replace("<", "<\u200B")
   );
   return `<transcript>\n${escaped}\n</transcript>`;

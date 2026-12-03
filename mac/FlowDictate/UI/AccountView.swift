@@ -8,6 +8,9 @@ struct AccountView: View {
     @State private var grokKey = FlowReader.grokKey
     @State private var nvidiaKey = CloudPolisher.nvidiaKey
     @State private var nvidiaPolishModel = CloudPolisher.nvidiaPolishModel
+    @State private var localLLMEnabled = CloudPolisher.localLLMEnabled
+    @State private var localLLMBaseURL = CloudPolisher.localLLMBaseURL
+    @State private var localLLMModel = CloudPolisher.localLLMModel
     @State private var preferManaged = CloudPolisher.preferManagedPro
     @State private var saved = false
     @State private var refreshing = false
@@ -166,20 +169,58 @@ struct AccountView: View {
                 }
             }
 
-            Section("Gemini API key") {
+            Section("Gemini API key — polish + highlight-to-speak") {
                 SecureField("AIza…", text: $geminiKey)
                     .textFieldStyle(.roundedBorder)
+                Text("Used for AI dictation polish (when OpenAI/NVIDIA are unset) and Gemini voice read-aloud.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 keyTestRow(status: tester.geminiKeyStatus) {
                     Task { await tester.testGemini(key: geminiKey) }
                 }
             }
 
-            Section("Grok (xAI) API key") {
+            Section("Grok (xAI) API key — polish + highlight-to-speak") {
                 SecureField("xai-…", text: $grokKey)
                     .textFieldStyle(.roundedBorder)
+                Text("Used for AI dictation polish (BYO fallback) and Grok / cloned-voice read-aloud.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 keyTestRow(status: tester.grokKeyStatus) {
                     Task { await tester.testGrok(key: grokKey) }
                 }
+            }
+
+            Section("Local LLM (Ollama / LM Studio)") {
+                Toggle("Use local OpenAI-compatible server for polish", isOn: $localLLMEnabled)
+                    .toggleStyle(.switch)
+                    .onChange(of: localLLMEnabled) { _ in FeedbackEngine.shared.toggle() }
+                HStack {
+                    Button("Ollama (:11434)") {
+                        FeedbackEngine.shared.tap()
+                        localLLMBaseURL = "http://127.0.0.1:11434/v1"
+                        localLLMModel = "llama3.2"
+                        localLLMEnabled = true
+                    }
+                    .dictasteGlassButton()
+                    Button("LM Studio (:1234)") {
+                        FeedbackEngine.shared.tap()
+                        localLLMBaseURL = "http://127.0.0.1:1234/v1"
+                        localLLMModel = "local-model"
+                        localLLMEnabled = true
+                    }
+                    .dictasteGlassButton()
+                }
+                TextField("http://127.0.0.1:11434/v1", text: $localLLMBaseURL)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Model (e.g. llama3.2)", text: $localLLMModel)
+                    .textFieldStyle(.roundedBorder)
+                Text("Restricted to localhost / 127.0.0.1 only. Runs offline without an API key.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {
@@ -341,6 +382,13 @@ struct AccountView: View {
         CloudPolisher.openAIKey = openAIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         CloudPolisher.nvidiaKey = nvidiaKey.trimmingCharacters(in: .whitespacesAndNewlines)
         CloudPolisher.nvidiaPolishModel = nvidiaPolishModel
+        CloudPolisher.geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        CloudPolisher.grokKey = grokKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        CloudPolisher.localLLMEnabled = localLLMEnabled
+        CloudPolisher.localLLMBaseURL = localLLMBaseURL
+        CloudPolisher.localLLMModel = localLLMModel
+        localLLMBaseURL = CloudPolisher.localLLMBaseURL
+        localLLMModel = CloudPolisher.localLLMModel
         FlowReader.openAIKey = openAIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         FlowReader.geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         FlowReader.grokKey = grokKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -362,7 +410,9 @@ struct AccountView: View {
     private func resetAllLocalSettings() {
         let keys = [
             "proLicenseKey", "openAIAPIKey", "geminiAPIKey", "grokAPIKey", "nvidiaAPIKey",
-            "nvidiaPolishModel", "preferManagedPro", "apiBaseURL", "openAIModel",
+            "nvidiaPolishModel", "geminiPolishModel", "grokPolishModel",
+            "localLLMEnabled", "localLLMBaseURL", "localLLMModel",
+            "preferManagedPro", "apiBaseURL", "openAIModel",
             "flowReadProvider", "flowReadRate", "flowReadSystemVoice",
             "flowReadOpenAIVoice", "flowReadGeminiVoice", "flowReadGrokVoice",
             "flowReadNvidiaVoice", "flowReadAuto", "flowReadPromptV2",
@@ -374,6 +424,7 @@ struct AccountView: View {
         }
         KeychainStore.clearAll()
         CloudPolisher.preferManagedPro = true
+        CloudPolisher.localLLMEnabled = false
 
         licenseKey = ""
         openAIKey = ""
@@ -381,6 +432,9 @@ struct AccountView: View {
         grokKey = ""
         nvidiaKey = ""
         nvidiaPolishModel = CloudPolisher.nvidiaPolishModels[0]
+        localLLMEnabled = false
+        localLLMBaseURL = "http://127.0.0.1:11434/v1"
+        localLLMModel = "llama3.2"
         preferManaged = true
         provider = .system
         rate = 1.0

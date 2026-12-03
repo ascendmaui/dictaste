@@ -208,6 +208,33 @@ enum SecurityPolicy {
         return components.url ?? canonicalBaseURL
     }
 
+    /// Validates an optional localhost OpenAI-compatible server URL (Ollama / LM Studio).
+    /// Restricts cleartext `http://` strictly to loopback addresses with no embedded credentials.
+    static func validatedLocalLLMBaseURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return URL(string: "http://127.0.0.1:11434/v1")
+        }
+
+        guard var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              scheme == "http" || scheme == "https",
+              host == "localhost" || host == "127.0.0.1" || host == "::1",
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil
+        else {
+            return nil
+        }
+
+        let cleanPath = components.path.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        components.path = cleanPath.isEmpty ? "/v1" : cleanPath
+        return components.url
+    }
+
     /// Validates an LLM model identifier so arbitrary control characters cannot be injected.
     static func validatedModelIdentifier(_ raw: String?, fallback: String) -> String {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -230,9 +257,9 @@ enum SecurityPolicy {
     /// Wraps raw speech inside `<transcript>` tags while neutralizing embedded tag breakouts.
     static func wrapUntrustedTranscript(_ text: String) -> String {
         let escaped = text.replacingOccurrences(
-            of: #"</?transcript\s*>"#,
-            with: "<\u{200B}transcript>",
-            options: [.regularExpression, .caseInsensitive]
+            of: #"(?i)<\s*(/?\s*transcript\b[^>]*>)"#,
+            with: "<\u{200B}$1",
+            options: .regularExpression
         )
         return "<transcript>\n\(escaped)\n</transcript>"
     }

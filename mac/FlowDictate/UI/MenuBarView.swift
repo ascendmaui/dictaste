@@ -266,8 +266,8 @@ struct MenuBarView: View {
         if !CloudPolisher.licenseKey.isEmpty, CloudPolisher.preferManagedPro {
             return "Using managed polish (free 2,000 words/day or Pro)."
         }
-        if !CloudPolisher.openAIKey.isEmpty {
-            return "Using your OpenAI API key."
+        if let byoLabel = CloudPolisher.activeBYOProviderLabel {
+            return "Using \(byoLabel)."
         }
         if let reason = appState.polisher.unavailabilityReason {
             return "\(reason). Add a free license key in Account."
