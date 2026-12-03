@@ -1,0 +1,701 @@
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+struct DictationRecord: Codable, Identifiable, Equatable {
+    let id: UUID
+    let text: String
+    let date: Date
+    let duration: TimeInterval
+}
+
+@MainActor
+final class AppState: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case recording
+        case transcribing
+        case polishing
+        case inserting
+        case reading
+        case error(String)
+    }
+
+    enum TriggerSource {
+        case holdFn   // hold fn to talk, release to insert
+        case toggleTap // tap left ⌥ to start, tap again to stop
+    }
+
+    @Published var phase: Phase = .idle
+    @Published var triggerSource: TriggerSource = .holdFn
+    @Published var optionTapEnabled: Bool = (UserDefaults.standard.object(forKey: "optionTapEnabled") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(optionTapEnabled, forKey: "optionTapEnabled") }
+    }
+    @Published var polishEnabled: Bool = (UserDefaults.standard.object(forKey: "polishEnabled") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(polishEnabled, forKey: "polishEnabled") }
+    }
+    @Published var agentEnabled = false
+    @Published var volatileText = ""
+    @Published var levelHistory: [Float] = []
+    @Published var currentLevel: Float = 0
+    @Published var modelStatus = "Checking speech model…"
+    @Published var modelReady = false
+    @Published var history: [DictationRecord] = []
+    /// Text selected for highlight-to-speak; shown in the Read chip until dismissed or finished.
+    @Published var pendingReadText: String?
+    /// Click the idle HUD pill to expand a control island; click Min / double-click to collapse.
+    @Published var controlIslandExpanded = false
+    var usage = UsageStore.shared
+
+    let permissions = PermissionsModel()
+    let hotkey = HotkeyMonitor()
+    let polisher = TextPolisher()
+    let flowReader = FlowReader()
+
+    private let recorder = AudioRecorder()
+    private let inserter = TextInserter()
+    private var hud: HUDController?
+    private var readPrompt: ReadPromptController?
+    private var onboardingWindow: NSWindow?
+    private var vocabularyWindow: NSWindow?
+    private var accountWindow: NSWindow?
+    private var pollTimer: Timer?
+    private var pressTime = Date.distantPast
+    private var sessionTask: Task<TranscriptionSession, Error>?
+    private var dismissTask: Task<Void, Never>?
+    private var backgroundActivity: NSObjectProtocol?
+    private var readerWatchTask: Task<Void, Never>?
+    /// Fingerprint of text we already auto-read (avoid re-loop on same highlight).
+    private var lastReadFingerprint: String = ""
+    private var readingEventMonitors: [Any] = []
+    private let selectionMonitor = SelectionMonitor()
+
+    private static let historyKey = "dictationHistory"
+    private static let agentPlistName = "com.johnmatveyev.flowdictate.plist"
+    private static let agentOptOutKey = "backgroundAgentOptOut"
+
+    func start() {
+        KeychainStore.migrateLegacyDefaultsIfNeeded()
+        // One-time: old builds defaulted to instant auto-read on every highlight.
+        // v2 shows a Read chip instead unless the user opts into "start immediately".
+        if UserDefaults.standard.object(forKey: "flowReadPromptV2") == nil {
+            UserDefaults.standard.set(false, forKey: "flowReadAuto")
+            UserDefaults.standard.set(true, forKey: "flowReadPromptV2")
+            flowReader.autoReadEnabled = false
+        }
+
+        AmbientLight.shared.start()
+        hud = HUDController(appState: self)
+        readPrompt = ReadPromptController(appState: self)
+        // Always-visible mini pill; expands only while dictating.
+        hud?.show()
+        loadHistory()
+        permissions.refresh()
+        // Only block on mic + accessibility. fn key is optional.
+        // Also force setup if not in /Applications (TCC Accessibility won't stick).
+        if !permissions.requiredGranted || !permissions.locationOK {
+            showOnboarding()
+        }
+
+        // Never let App Nap idle the hotkey listener.
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.background, .automaticTerminationDisabled],
+            reason: "Listening for the dictation hotkey"
+        )
+        registerBackgroundAgent()
+
+        hotkey.onPress = { [weak self] in self?.beginDictation(source: .holdFn) }
+        hotkey.onRelease = { [weak self] in
+            guard let self, self.triggerSource == .holdFn else { return }
+            self.endDictation()
+        }
+        hotkey.onCancel = { [weak self] in
+            guard let self, self.triggerSource == .holdFn else { return }
+            self.cancelDictation()
+        }
+        hotkey.onToggleTap = { [weak self] in self?.handleToggleTap() }
+        hotkey.onEscape = { [weak self] in
+            guard let self else { return }
+            if self.pendingReadText != nil || self.phase == .reading {
+                self.stopFlowRead()
+            } else {
+                self.cancelDictation()
+            }
+        }
+        hotkey.isDictationActiveProvider = { [weak self] in
+            MainActor.assumeIsolated {
+                switch self?.phase {
+                case .recording, .transcribing, .polishing, .reading: return true
+                default: return false
+                }
+            }
+        }
+        hotkey.startIfPossible()
+
+        installReadingKeyMonitors()
+        startSelectionMonitor()
+
+        recorder.onLevel = { [weak self] level in
+            guard let self, self.phase == .recording else { return }
+            self.currentLevel = level
+            self.levelHistory.append(level)
+            if self.levelHistory.count > 28 { self.levelHistory.removeFirst() }
+        }
+
+        // Keep permission state fresh and the event tap alive.
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let axBefore = self.permissions.axGranted
+                self.permissions.refresh()
+                if self.permissions.axGranted {
+                    // Newly granted after relaunch — start listeners immediately.
+                    if !axBefore {
+                        self.hotkey.startIfPossible()
+                    }
+                    self.hotkey.ensureHealthy()
+                    if !self.selectionMonitor.isRunning {
+                        self.selectionMonitor.start()
+                    }
+                }
+                self.agentEnabled = SMAppService.agent(plistName: Self.agentPlistName).status == .enabled
+            }
+        }
+
+        polisher.prewarm()
+
+        Task {
+            do {
+                try await SpeechModel.ensureInstalled()
+                modelStatus = "Speech model ready"
+                modelReady = true
+            } catch {
+                modelStatus = "Speech model failed: \(error.localizedDescription)"
+            }
+        }
+
+        Task {
+            await usage.refreshFromServer()
+        }
+    }
+
+    // MARK: - HUD design preview (--hud-preview)
+
+    func startHUDPreview() {
+        AmbientLight.shared.start()
+        hud = HUDController(appState: self)
+        hud?.show()
+        Task { await runPreviewLoop() }
+    }
+
+    private func runPreviewLoop() async {
+        let sample = "So I was thinking we should move the meeting to Tuesday because the client isn't available on Monday"
+            .split(separator: " ").map(String.init)
+        var t = 0.0
+        while !Task.isCancelled {
+            phase = .idle
+            controlIslandExpanded = false
+            volatileText = ""
+            hud?.show()
+            hudRelayout()
+            try? await Task.sleep(for: .seconds(1.5))
+            controlIslandExpanded = true
+            hudRelayout()
+            try? await Task.sleep(for: .seconds(2.0))
+            controlIslandExpanded = false
+
+            phase = .recording
+            triggerSource = .toggleTap
+            volatileText = ""
+            levelHistory = []
+            hud?.show()
+            hudRelayout()
+            for index in sample.indices {
+                volatileText = sample[0...index].joined(separator: " ")
+                for _ in 0..<4 {
+                    t += 0.31
+                    let level = Float(0.4 + 0.28 * sin(t) + Double.random(in: 0...0.28))
+                    currentLevel = min(1, max(0.05, level))
+                    levelHistory.append(currentLevel)
+                    if levelHistory.count > 28 { levelHistory.removeFirst() }
+                    try? await Task.sleep(for: .milliseconds(70))
+                }
+            }
+            phase = .polishing
+            try? await Task.sleep(for: .seconds(1.4))
+            volatileText = "So I was thinking we should move the meeting to Tuesday, since the client isn't available on Monday."
+            phase = .inserting
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    // MARK: - Always-on background agent
+
+    /// launchd agent: starts the app at login and relaunches it after a crash.
+    /// Quitting from the menu (clean exit) stays quit until next login.
+    private func registerBackgroundAgent() {
+        // Migrate off the v1 plain login item.
+        if SMAppService.mainApp.status == .enabled {
+            try? SMAppService.mainApp.unregister()
+        }
+        let agent = SMAppService.agent(plistName: Self.agentPlistName)
+        if agent.status != .enabled,
+           UserDefaults.standard.object(forKey: Self.agentOptOutKey) == nil {
+            try? agent.register()
+        }
+        agentEnabled = agent.status == .enabled
+    }
+
+    func setAgentEnabled(_ enabled: Bool) {
+        let agent = SMAppService.agent(plistName: Self.agentPlistName)
+        if enabled {
+            UserDefaults.standard.removeObject(forKey: Self.agentOptOutKey)
+            try? agent.register()
+        } else {
+            UserDefaults.standard.set(true, forKey: Self.agentOptOutKey)
+            try? agent.unregister()
+        }
+        agentEnabled = agent.status == .enabled
+    }
+
+    // MARK: - Dictation lifecycle
+
+    private func handleToggleTap() {
+        guard optionTapEnabled else { return }
+        switch phase {
+        case .idle, .inserting:
+            beginDictation(source: .toggleTap)
+        case .recording:
+            endDictation()
+        default:
+            break
+        }
+    }
+
+    // MARK: - Highlight-to-speak
+
+    /// Space = play/pause, Esc = cancel (reading mode only).
+    private func installReadingKeyMonitors() {
+        let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            Task { @MainActor in
+                _ = self?.handleReadingKey(event)
+            }
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            // Local monitor runs on main; swallow handled keys.
+            var handled = false
+            if Thread.isMainThread {
+                handled = self?.handleReadingKey(event) ?? false
+            }
+            return handled ? nil : event
+        }
+        if let global { readingEventMonitors.append(global) }
+        if let local { readingEventMonitors.append(local) }
+    }
+
+    /// Returns true if the key was handled (should not propagate).
+    @discardableResult
+    private func handleReadingKey(_ event: NSEvent) -> Bool {
+        // Esc dismisses pending Read chip or stops playback
+        if event.keyCode == 53 {
+            if pendingReadText != nil || phase == .reading {
+                stopFlowRead()
+                return true
+            }
+            return false
+        }
+        guard phase == .reading else { return false }
+        // Space without cmd/ctrl/opt → play/pause
+        if event.keyCode == 49,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            flowReader.togglePlayPause()
+            return true
+        }
+        return false
+    }
+
+    /// Mouse drag-highlight → capture text → Read chip (or instant if setting on).
+    private func startSelectionMonitor() {
+        selectionMonitor.onSelection = { [weak self] text in
+            self?.handleAutoSelection(text)
+        }
+        if permissions.axGranted {
+            selectionMonitor.start()
+        }
+        // Also (re)start when AX becomes granted via poll timer path below.
+    }
+
+    private func handleAutoSelection(_ text: String) {
+        flowReader.reloadSettingsFromDefaults()
+        switch phase {
+        case .recording, .transcribing, .polishing, .inserting:
+            return
+        default:
+            break
+        }
+        // Already reading this exact text — keep controls, don't restart
+        if phase == .reading, flowReader.text == text { return }
+
+        // Optional power-user path: start immediately (Account toggle).
+        if flowReader.autoReadEnabled {
+            pendingReadText = text
+            readPrompt?.showNearCursor()
+            startFlowRead(text: text)
+            return
+        }
+
+        // Default: show Read chip near cursor — user must click to speak.
+        presentReadPrompt(text: text)
+    }
+
+    /// Show floating Read button near the cursor for the given selection.
+    func presentReadPrompt(text: String) {
+        // If we were mid-read, stop audio but keep the new selection ready.
+        if phase == .reading {
+            readerWatchTask?.cancel()
+            readerWatchTask = nil
+            flowReader.stop(clearText: false)
+            hud?.setInteractive(false)
+            finishCycle()
+        }
+        pendingReadText = text
+        lastReadFingerprint = text
+        readPrompt?.showNearCursor()
+    }
+
+    /// User clicked Read on the chip.
+    func confirmPendingRead() {
+        guard let text = pendingReadText, !text.isEmpty else { return }
+        startFlowRead(text: text)
+        GrowthTrack.once("first_read")
+        // Keep chip visible for pause / stop while speaking
+        readPrompt?.showNearCursor()
+    }
+
+    /// Dismiss chip without reading (or after user closes it).
+    func dismissReadPrompt() {
+        pendingReadText = nil
+        lastReadFingerprint = ""
+        selectionMonitor.resetDedupe()
+        readPrompt?.hide()
+    }
+
+    /// Manual trigger from menu (still supported).
+    func startFlowReadFromSelection() {
+        if phase == .recording || phase == .transcribing || phase == .polishing {
+            return
+        }
+        Task { @MainActor in
+            // Prefer live AX; fall back to clipboard steal once.
+            var text = SelectionReader.selectedText()
+            if text == nil || text?.isEmpty == true {
+                text = await SelectionReader.selectedTextViaClipboardSteal()
+            }
+            guard let text, !text.isEmpty else {
+                self.phase = .error("Highlight text with your mouse")
+                self.hud?.show()
+                self.dismissTask?.cancel()
+                self.dismissTask = Task {
+                    try? await Task.sleep(for: .seconds(1.4))
+                    guard !Task.isCancelled else { return }
+                    if case .error = self.phase { self.finishCycle() }
+                }
+                return
+            }
+            // Menu path still shows the chip so user can confirm (consistent UX).
+            self.presentReadPrompt(text: text)
+        }
+    }
+
+    func startFlowRead(text: String) {
+        dismissTask?.cancel()
+        if phase == .recording { cancelDictation() }
+        pendingReadText = text
+        lastReadFingerprint = text
+        controlIslandExpanded = false
+        phase = .reading
+        volatileText = text
+        hud?.show()
+        hud?.setInteractive(true)
+        readPrompt?.showNearCursor()
+        hudRelayout()
+        flowReader.speak(text)
+        readerWatchTask?.cancel()
+        readerWatchTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                if self.phase != .reading { break }
+                switch self.flowReader.state {
+                case .idle:
+                    // Finished naturally → neutral mini pill
+                    if !self.flowReader.text.isEmpty {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        if self.phase == .reading, case .idle = self.flowReader.state {
+                            self.finishReadingNeutral()
+                        }
+                    }
+                    return
+                case .error(let msg):
+                    self.phase = .error(msg)
+                    self.hud?.setInteractive(true)
+                    try? await Task.sleep(for: .seconds(2.0))
+                    if case .error = self.phase { self.finishCycle() }
+                    return
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Esc / stop: cancel audio, clear, back to neutral.
+    func stopFlowRead() {
+        readerWatchTask?.cancel()
+        readerWatchTask = nil
+        flowReader.stop(clearText: true)
+        // Allow re-drag of the same text to read again
+        lastReadFingerprint = ""
+        pendingReadText = nil
+        selectionMonitor.resetDedupe()
+        readPrompt?.hide()
+        hud?.setInteractive(false)
+        switch phase {
+        case .reading, .error:
+            finishCycle()
+        default:
+            break
+        }
+    }
+
+    /// Natural end of speech — same neutral state.
+    private func finishReadingNeutral() {
+        readerWatchTask?.cancel()
+        readerWatchTask = nil
+        flowReader.stop(clearText: false)
+        // Leave chip for a moment with text so user can re-Read, then hide.
+        // Actually hide and clear — re-drag to get chip again.
+        pendingReadText = nil
+        readPrompt?.hide()
+        hud?.setInteractive(false)
+        if phase == .reading {
+            finishCycle()
+        }
+    }
+
+    func beginDictation(source: TriggerSource) {
+        if phase == .reading { stopFlowRead() }
+        if phase == .inserting { dismissTask?.cancel(); finishCycle() }
+        guard phase == .idle else { return }
+        guard permissions.micGranted else { showOnboarding(); return }
+
+        triggerSource = source
+        phase = .recording
+        volatileText = ""
+        levelHistory = []
+        currentLevel = 0
+        pressTime = Date()
+        controlIslandExpanded = false
+        FeedbackEngine.shared.startRecord()
+        hud?.show()
+        hudRelayout()
+
+        do {
+            let (format, buffers) = try recorder.start()
+            sessionTask = Task {
+                let session = try await TranscriptionSession(
+                    inputFormat: format,
+                    buffers: buffers,
+                    onVolatile: { text in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.phase == .recording || self.phase == .transcribing else { return }
+                            self.volatileText = text
+                        }
+                    }
+                )
+                return session
+            }
+        } catch {
+            fail("Mic error: \(error.localizedDescription)")
+        }
+    }
+
+    func endDictation() {
+        guard phase == .recording else { return }
+        // Accidental tap — under 0.25s of hold means it wasn't a dictation.
+        guard Date().timeIntervalSince(pressTime) >= 0.25 else {
+            cancelDictation()
+            return
+        }
+        let duration = Date().timeIntervalSince(pressTime)
+        phase = .transcribing
+        recorder.stop()
+        FeedbackEngine.shared.stopRecord()
+        hudRelayout()
+
+        Task {
+            do {
+                guard let sessionTask else { throw DictationError.noSession }
+                let session = try await sessionTask.value
+                let raw = try await session.finish()
+                let cleaned = VocabularyCorrector.apply(TextCleaner.clean(raw))
+                guard phase == .transcribing else { return }
+                guard !cleaned.isEmpty else {
+                    fail("No speech detected")
+                    return
+                }
+
+                var finalText = cleaned
+                if polishEnabled {
+                    // Managed free-tier hard stop: still insert raw cleaned text
+                    let managedBlocked = usage.isAtLimit
+                        && !CloudPolisher.licenseKey.isEmpty
+                        && CloudPolisher.preferManagedPro
+                        && CloudPolisher.openAIKey.isEmpty
+                        && !polisher.isAvailable
+                    if !managedBlocked {
+                        phase = .polishing
+                        volatileText = cleaned
+                        // Order: Apple Intelligence (on-device, unlimited) → managed / BYO → raw
+                        if polisher.isAvailable, let apple = await polisher.polish(cleaned) {
+                            finalText = apple
+                        } else if let cloud = await CloudPolisher.polish(cleaned) {
+                            finalText = cloud
+                        }
+                        guard phase == .polishing else { return }
+                    }
+                }
+
+                volatileText = finalText
+                phase = .inserting
+                FeedbackEngine.shared.confirm()
+                inserter.insert(finalText + " ")
+                GrowthTrack.once("first_dictation")
+                if polishEnabled && finalText != cleaned {
+                    GrowthTrack.once("first_polish")
+                }
+                addToHistory(finalText, duration: duration)
+                dismissTask = Task {
+                    try? await Task.sleep(for: .seconds(0.9))
+                    guard !Task.isCancelled else { return }
+                    finishCycle()
+                }
+            } catch {
+                fail("Transcription failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelDictation() {
+        recorder.stop()
+        let task = sessionTask
+        sessionTask = nil
+        Task { (try? await task?.value)?.cancel() }
+        finishCycle()
+    }
+
+    func toggleControlIsland() {
+        guard phase == .idle else { return }
+        controlIslandExpanded.toggle()
+        if controlIslandExpanded {
+            FeedbackEngine.shared.confirm()
+        } else {
+            FeedbackEngine.shared.tap()
+        }
+        hudRelayout()
+    }
+
+    func collapseControlIsland() {
+        guard controlIslandExpanded else { return }
+        controlIslandExpanded = false
+        FeedbackEngine.shared.tap()
+        hudRelayout()
+    }
+
+    func hudRelayout() {
+        hud?.relayout()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            hud?.relayout()
+            try? await Task.sleep(for: .milliseconds(220))
+            hud?.relayout()
+        }
+    }
+
+    private func finishCycle() {
+        phase = .idle
+        volatileText = ""
+        levelHistory = []
+        currentLevel = 0
+        sessionTask = nil
+        controlIslandExpanded = false
+        hud?.setInteractive(true)
+        // Stay visible as the minimized green pill (do not hide).
+        hud?.show()
+        hudRelayout()
+    }
+
+    private func fail(_ message: String) {
+        recorder.stop()
+        phase = .error(SecurityPolicy.redactSecrets(message))
+        FeedbackEngine.shared.error()
+        dismissTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            finishCycle()
+        }
+    }
+
+    // MARK: - History
+
+    private func addToHistory(_ text: String, duration: TimeInterval) {
+        history.insert(DictationRecord(id: UUID(), text: text, date: .now, duration: duration), at: 0)
+        if history.count > 20 { history.removeLast(history.count - 20) }
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: Self.historyKey)
+        }
+    }
+
+    private func loadHistory() {
+        guard let data = UserDefaults.standard.data(forKey: Self.historyKey),
+              let records = try? JSONDecoder().decode([DictationRecord].self, from: data) else { return }
+        history = records
+    }
+
+    // MARK: - Onboarding window
+
+    func showOnboarding() {
+        // Recreate when closed so @State (install/permission flow) starts fresh.
+        if onboardingWindow?.isVisible == false { onboardingWindow = nil }
+        GlassWindows.present(
+            existing: &onboardingWindow,
+            title: "Set Up Dictaste",
+            size: NSSize(width: 500, height: 540),
+            minSize: NSSize(width: 460, height: 400)
+        ) {
+            OnboardingView(appState: self)
+        }
+    }
+
+    func showVocabulary() {
+        GlassWindows.present(
+            existing: &vocabularyWindow,
+            title: "Custom Vocabulary",
+            size: NSSize(width: 520, height: 480),
+            minSize: NSSize(width: 400, height: 320)
+        ) {
+            VocabularyView()
+        }
+    }
+
+    func showAccount() {
+        GlassWindows.present(
+            existing: &accountWindow,
+            title: "Account & Settings",
+            size: NSSize(width: 560, height: 720),
+            minSize: NSSize(width: 440, height: 420)
+        ) {
+            AccountView()
+        }
+    }
+}

@@ -1,0 +1,81 @@
+name: Bug report
+description: Something in Dictaste is broken or behaves unexpectedly.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Security issues** go to a private advisory instead: https://github.com/ascendmaui/dictaste/security/advisories/new
+        Never paste API keys or license keys (`dt_live_…`) here.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 10/11
+        - Web / PWA
+        - iOS
+        - Android
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Dictaste version
+      description: Menu bar / tray → About. e.g. 0.1.6 (build 7) or 0.1.92
+      placeholder: "0.1.6"
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS version
+      placeholder: "macOS 15.2 / Windows 11 23H2 / iOS 18.1"
+  - type: dropdown
+    id: polish_mode
+    attributes:
+      label: Polish mode
+      options:
+        - Local cleanup (offline)
+        - Dictaste managed (Free / Pro / Pro Plus)
+        - BYOK Gemini
+        - BYOK OpenAI
+        - BYOK xAI Grok
+        - BYOK NVIDIA
+        - Not applicable
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dictation / hotkey
+        - Text insertion into another app
+        - AI polish output
+        - Highlight-to-speak / voices
+        - Settings / keys / license
+        - Updates / install
+        - Other
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you got. For polish bugs, include the raw transcript and the output (remove anything private).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Notes
+        2. Hold fn and say "..."
+        3. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Optional. Check that no keys or personal data are included.
+      render: text

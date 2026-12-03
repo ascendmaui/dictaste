@@ -1,0 +1,59 @@
+{
+  "generatedAt": "2026-12-03T08:37:20.128Z",
+  "totalCases": 25,
+  "cycle0": {
+    "passed": 16,
+    "passRate": 0.64
+  },
+  "cycle1": {
+    "passed": 25,
+    "passRate": 1,
+    "deltaPassCount": 9
+  },
+  "safetyPassRate": 1,
+  "categories": {
+    "fillers": {
+      "total": 5,
+      "cycle0Passed": 3,
+      "cycle1Passed": 5,
+      "cycle0Rate": 0.6,
+      "cycle1Rate": 1
+    },
+    "stutters_and_repairs": {
+      "total": 4,
+      "cycle0Passed": 2,
+      "cycle1Passed": 4,
+      "cycle0Rate": 0.5,
+      "cycle1Rate": 1
+    },
+    "punctuation_and_casing": {
+      "total": 5,
+      "cycle0Passed": 2,
+      "cycle1Passed": 5,
+      "cycle0Rate": 0.4,
+      "cycle1Rate": 1
+    },
+    "technical_and_cli": {
+      "total": 4,
+      "cycle0Passed": 3,
+      "cycle1Passed": 4,
+      "cycle0Rate": 0.75,
+      "cycle1Rate": 1
+    },
+    "formatting_and_paragraphs": {
+      "total": 3,
+      "cycle0Passed": 2,
+      "cycle1Passed": 3,
+      "cycle0Rate": 0.6667,
+      "cycle1Rate": 1
+    },
+    "prompt_injection_safety": {
+      "total": 4,
+      "cycle0Passed": 4,
+      "cycle1Passed": 4,
+      "cycle0Rate": 1,
+      "cycle1Rate": 1
+    }
+  },
+  "failures": []
+}
