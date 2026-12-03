@@ -39,7 +39,7 @@ Most voice tools lock you into a $10–$20/month subscription just to send audio
 
 - **Hold-to-Dictate Anywhere:** Hold `fn` on macOS (or your custom global shortcut on Windows) and speak into Cursor, VS Code, Terminal, Claude Code, Linear, Slack, Mail, or any text input.
 - **Highlight-to-Speak Reader:** Select text in any app to hear it read aloud with zero-cost system voices or natural neural voices (OpenAI, Gemini, xAI Grok, NVIDIA Magpie)—complete with play/pause, speed controls, and a minimal floating bar.
-- **Bring Your Own Key (Free Forever for Developers):** Plug in your own **Google Gemini**, **OpenAI**, **xAI Grok**, or **NVIDIA NIM** key—or run **100% offline deterministic local cleanup** with no account and no network calls.
+- **Bring Your Own Key (Free Forever for Developers):** Plug in your own **Google Gemini**, **OpenAI**, **xAI Grok**, or **NVIDIA NIM** key, point to a local **Ollama / LM Studio** server (`http://127.0.0.1:11434/v1`), or run **100% offline deterministic local cleanup** with no account and no network calls across macOS, Windows, and Web/Mobile.
 - **Audio Stays Local on Mac:** macOS transcription runs on-device via Apple Speech (`SFSpeechRecognizer`). When AI polish is enabled, only the raw transcript text—never raw microphone audio—is sent to your chosen model provider.
 - **Native Performance:** Built in native **Swift / SwiftUI** on macOS (~3 MB notarized DMG with trackpad haptics, adaptive frosted-glass island, and Sparkle 2 updates), lightweight **Electron tray** on Windows, and a **Vite + React + Capacitor** universal app for Web/PWA, iOS, and Android.
 
@@ -194,7 +194,7 @@ pnpm cap:android               # open in Android Studio
 
 ### 4. Transcript Polish Benchmark & Self-Improvement Loop (`evals/`)
 
-Dictaste ships a zero-dependency Node.js evaluation harness testing 25 messy real-world voice transcripts (fillers, stutters, spoken self-corrections, CLI/code dictation, dates/currencies, formatting, and prompt-injection attacks):
+Dictaste ships a zero-dependency Node.js evaluation harness testing 62 messy real-world voice transcripts (fillers across EN/FR/DE, stutters, spoken self-corrections, CLI `--flags` & URL dictation, dates/currencies, formatting, and prompt-injection attacks):
 
 ```bash
 node evals/polish-bench.mjs

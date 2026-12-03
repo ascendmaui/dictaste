@@ -3,7 +3,7 @@
  * - Tray app + lime brand icon
  * - Global shortcut Ctrl+Shift+Space starts/stops mic capture
  * - Web Speech / OpenAI Whisper / local whisper.cpp STT in always-on-top HUD
- * - Auto polish via /api/v1/polish (or localCleanup fallback) + paste (Ctrl+V) on stop
+ * - Auto polish via /api/v1/polish or BYOK LLM (NVIDIA / OpenAI / Gemini / Grok / Ollama) + localCleanup fallback
  * - Hardened BrowserWindows, OS safeStorage key encryption, and execFile subprocesses
  */
 const {
@@ -21,6 +21,7 @@ const {
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const http = require("http");
 const https = require("https");
 const crypto = require("crypto");
 const { execFile } = require("child_process");
@@ -32,6 +33,9 @@ const {
   sanitizeConfigInput,
   serializeConfigForDisk,
   deserializeConfigFromDisk,
+  hasAnyPolishCredential,
+  resolvePolishPlan,
+  extractPolishedText,
   validateWhisperCliInvocation,
   redactSecrets,
   localCleanup,
@@ -85,7 +89,7 @@ let hudWin = null;
 let listening = false;
 let cfg = null;
 
-function requestJson(url, { method = "GET", headers = {}, body } = {}) {
+function requestJson(url, { method = "GET", headers = {}, body, allowLoopbackHttp = false } = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -94,17 +98,23 @@ function requestJson(url, { method = "GET", headers = {}, body } = {}) {
       reject(new Error("Invalid request URL"));
       return;
     }
-    if (parsed.protocol !== "https:") {
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    const isHttps = parsed.protocol === "https:";
+    const isPermittedLocalHttp = allowLoopbackHttp && isLoopback && parsed.protocol === "http:";
+    if (!isHttps && !isPermittedLocalHttp) {
       reject(new Error("Only HTTPS endpoints are permitted"));
       return;
     }
 
+    const transport = parsed.protocol === "http:" ? http : https;
+    const defaultPort = parsed.protocol === "http:" ? 80 : 443;
     const payload = body === undefined ? null : typeof body === "string" ? body : JSON.stringify(body);
-    const req = https.request(
+    const req = transport.request(
       {
         hostname: parsed.hostname,
         path: parsed.pathname + parsed.search,
-        port: parsed.port || 443,
+        port: parsed.port || defaultPort,
         method,
         headers: {
           "Content-Type": "application/json",
@@ -151,19 +161,27 @@ function requestJson(url, { method = "GET", headers = {}, body } = {}) {
 async function polishText(text) {
   const source = String(text || "");
   if (!cfg.polish || !source.trim()) return source;
-  if (!cfg.licenseKey) return localCleanup(source);
-  const base = validateApiBase(cfg.apiBase || DEFAULT_API);
-  try {
-    const { status, json } = await requestJson(`${base}/api/v1/polish`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${cfg.licenseKey}` },
-      body: { text: source },
-    });
-    if (status === 200 && typeof json.text === "string" && json.text.trim()) {
-      return json.text;
+  // Build ordered managed/BYOK/localhost-Ollama request steps; keep /api/v1/polish reference explicit.
+  const plan = resolvePolishPlan(source, cfg, DEFAULT_API);
+  for (const step of plan) {
+    try {
+      const targetUrl =
+        step.provider === "managed"
+          ? `${validateApiBase(cfg.apiBase || DEFAULT_API)}/api/v1/polish`
+          : step.url;
+      const { status, json } = await requestJson(targetUrl, {
+        method: "POST",
+        headers: step.headers,
+        body: step.body,
+        allowLoopbackHttp: Boolean(step.allowLoopbackHttp),
+      });
+      if (status >= 200 && status < 300) {
+        const polished = extractPolishedText(step.provider, json, source);
+        if (polished) return polished;
+      }
+    } catch {
+      /* fall through to next configured provider or deterministic local cleanup */
     }
-  } catch {
-    /* fall back to deterministic local cleanup */
   }
   return localCleanup(source);
 }
@@ -397,7 +415,7 @@ async function startListening() {
       sttMode: cfg.sttMode || "webspeech",
     });
   }
-  if (!cfg.licenseKey) {
+  if (!hasAnyPolishCredential(cfg)) {
     openSettings();
   }
 }
@@ -553,7 +571,7 @@ app.whenReady().then(() => {
     return { polished };
   });
 
-  if (!cfg.licenseKey) {
+  if (!hasAnyPolishCredential(cfg)) {
     setTimeout(() => openSettings(), 400);
   }
 });

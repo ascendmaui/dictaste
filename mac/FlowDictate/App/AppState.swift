@@ -551,7 +551,7 @@ final class AppState: ObservableObject {
                     let managedBlocked = usage.isAtLimit
                         && !CloudPolisher.licenseKey.isEmpty
                         && CloudPolisher.preferManagedPro
-                        && CloudPolisher.openAIKey.isEmpty
+                        && !CloudPolisher.hasBYOProvider
                         && !polisher.isAvailable
                     if !managedBlocked {
                         phase = .polishing
