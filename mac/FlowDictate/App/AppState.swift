@@ -41,6 +41,10 @@ final class AppState: ObservableObject {
     @Published var modelStatus = "Checking speech model…"
     @Published var modelReady = false
     @Published var history: [DictationRecord] = []
+    /// Text selected for highlight-to-speak; shown in the Read chip until dismissed or finished.
+    @Published var pendingReadText: String?
+    /// Click the idle HUD pill to expand a control island; click Min / double-click to collapse.
+    @Published var controlIslandExpanded = false
     var usage = UsageStore.shared
 
     let permissions = PermissionsModel()
@@ -51,6 +55,7 @@ final class AppState: ObservableObject {
     private let recorder = AudioRecorder()
     private let inserter = TextInserter()
     private var hud: HUDController?
+    private var readPrompt: ReadPromptController?
     private var onboardingWindow: NSWindow?
     private var vocabularyWindow: NSWindow?
     private var accountWindow: NSWindow?
@@ -71,13 +76,24 @@ final class AppState: ObservableObject {
 
     func start() {
         KeychainStore.migrateLegacyDefaultsIfNeeded()
+        // One-time: old builds defaulted to instant auto-read on every highlight.
+        // v2 shows a Read chip instead unless the user opts into "start immediately".
+        if UserDefaults.standard.object(forKey: "flowReadPromptV2") == nil {
+            UserDefaults.standard.set(false, forKey: "flowReadAuto")
+            UserDefaults.standard.set(true, forKey: "flowReadPromptV2")
+            flowReader.autoReadEnabled = false
+        }
+
+        AmbientLight.shared.start()
         hud = HUDController(appState: self)
+        readPrompt = ReadPromptController(appState: self)
         // Always-visible mini pill; expands only while dictating.
         hud?.show()
         loadHistory()
         permissions.refresh()
         // Only block on mic + accessibility. fn key is optional.
-        if !permissions.requiredGranted {
+        // Also force setup if not in /Applications (TCC Accessibility won't stick).
+        if !permissions.requiredGranted || !permissions.locationOK {
             showOnboarding()
         }
 
@@ -100,7 +116,7 @@ final class AppState: ObservableObject {
         hotkey.onToggleTap = { [weak self] in self?.handleToggleTap() }
         hotkey.onEscape = { [weak self] in
             guard let self else { return }
-            if self.phase == .reading {
+            if self.pendingReadText != nil || self.phase == .reading {
                 self.stopFlowRead()
             } else {
                 self.cancelDictation()
@@ -130,8 +146,13 @@ final class AppState: ObservableObject {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                let axBefore = self.permissions.axGranted
                 self.permissions.refresh()
                 if self.permissions.axGranted {
+                    // Newly granted after relaunch — start listeners immediately.
+                    if !axBefore {
+                        self.hotkey.startIfPossible()
+                    }
                     self.hotkey.ensureHealthy()
                     if !self.selectionMonitor.isRunning {
                         self.selectionMonitor.start()
@@ -161,6 +182,7 @@ final class AppState: ObservableObject {
     // MARK: - HUD design preview (--hud-preview)
 
     func startHUDPreview() {
+        AmbientLight.shared.start()
         hud = HUDController(appState: self)
         hud?.show()
         Task { await runPreviewLoop() }
@@ -171,11 +193,23 @@ final class AppState: ObservableObject {
             .split(separator: " ").map(String.init)
         var t = 0.0
         while !Task.isCancelled {
+            phase = .idle
+            controlIslandExpanded = false
+            volatileText = ""
+            hud?.show()
+            hudRelayout()
+            try? await Task.sleep(for: .seconds(1.5))
+            controlIslandExpanded = true
+            hudRelayout()
+            try? await Task.sleep(for: .seconds(2.0))
+            controlIslandExpanded = false
+
             phase = .recording
             triggerSource = .toggleTap
             volatileText = ""
             levelHistory = []
             hud?.show()
+            hudRelayout()
             for index in sample.indices {
                 volatileText = sample[0...index].joined(separator: " ")
                 for _ in 0..<4 {
@@ -262,6 +296,14 @@ final class AppState: ObservableObject {
     /// Returns true if the key was handled (should not propagate).
     @discardableResult
     private func handleReadingKey(_ event: NSEvent) -> Bool {
+        // Esc dismisses pending Read chip or stops playback
+        if event.keyCode == 53 {
+            if pendingReadText != nil || phase == .reading {
+                stopFlowRead()
+                return true
+            }
+            return false
+        }
         guard phase == .reading else { return false }
         // Space without cmd/ctrl/opt → play/pause
         if event.keyCode == 49,
@@ -269,15 +311,10 @@ final class AppState: ObservableObject {
             flowReader.togglePlayPause()
             return true
         }
-        // Esc → cancel + clear + neutral
-        if event.keyCode == 53 {
-            stopFlowRead()
-            return true
-        }
         return false
     }
 
-    /// Mouse drag-highlight → capture text → auto-read (no menu, no Notes).
+    /// Mouse drag-highlight → capture text → Read chip (or instant if setting on).
     private func startSelectionMonitor() {
         selectionMonitor.onSelection = { [weak self] text in
             self?.handleAutoSelection(text)
@@ -290,18 +327,57 @@ final class AppState: ObservableObject {
 
     private func handleAutoSelection(_ text: String) {
         flowReader.reloadSettingsFromDefaults()
-        guard flowReader.autoReadEnabled else { return }
         switch phase {
         case .recording, .transcribing, .polishing, .inserting:
             return
         default:
             break
         }
-        // Already reading this exact text
+        // Already reading this exact text — keep controls, don't restart
         if phase == .reading, flowReader.text == text { return }
-        // New drag of different text while reading → switch
-        // Same text after natural finish: SelectionMonitor dedupes until re-drag (resetDedupe on Esc)
+
+        // Optional power-user path: start immediately (Account toggle).
+        if flowReader.autoReadEnabled {
+            pendingReadText = text
+            readPrompt?.showNearCursor()
+            startFlowRead(text: text)
+            return
+        }
+
+        // Default: show Read chip near cursor — user must click to speak.
+        presentReadPrompt(text: text)
+    }
+
+    /// Show floating Read button near the cursor for the given selection.
+    func presentReadPrompt(text: String) {
+        // If we were mid-read, stop audio but keep the new selection ready.
+        if phase == .reading {
+            readerWatchTask?.cancel()
+            readerWatchTask = nil
+            flowReader.stop(clearText: false)
+            hud?.setInteractive(false)
+            finishCycle()
+        }
+        pendingReadText = text
+        lastReadFingerprint = text
+        readPrompt?.showNearCursor()
+    }
+
+    /// User clicked Read on the chip.
+    func confirmPendingRead() {
+        guard let text = pendingReadText, !text.isEmpty else { return }
         startFlowRead(text: text)
+        GrowthTrack.once("first_read")
+        // Keep chip visible for pause / stop while speaking
+        readPrompt?.showNearCursor()
+    }
+
+    /// Dismiss chip without reading (or after user closes it).
+    func dismissReadPrompt() {
+        pendingReadText = nil
+        lastReadFingerprint = ""
+        selectionMonitor.resetDedupe()
+        readPrompt?.hide()
     }
 
     /// Manual trigger from menu (still supported).
@@ -326,18 +402,23 @@ final class AppState: ObservableObject {
                 }
                 return
             }
-            self.startFlowRead(text: text)
+            // Menu path still shows the chip so user can confirm (consistent UX).
+            self.presentReadPrompt(text: text)
         }
     }
 
     func startFlowRead(text: String) {
         dismissTask?.cancel()
         if phase == .recording { cancelDictation() }
+        pendingReadText = text
         lastReadFingerprint = text
+        controlIslandExpanded = false
         phase = .reading
         volatileText = text
         hud?.show()
         hud?.setInteractive(true)
+        readPrompt?.showNearCursor()
+        hudRelayout()
         flowReader.speak(text)
         readerWatchTask?.cancel()
         readerWatchTask = Task { [weak self] in
@@ -375,7 +456,9 @@ final class AppState: ObservableObject {
         flowReader.stop(clearText: true)
         // Allow re-drag of the same text to read again
         lastReadFingerprint = ""
+        pendingReadText = nil
         selectionMonitor.resetDedupe()
+        readPrompt?.hide()
         hud?.setInteractive(false)
         switch phase {
         case .reading, .error:
@@ -390,6 +473,10 @@ final class AppState: ObservableObject {
         readerWatchTask?.cancel()
         readerWatchTask = nil
         flowReader.stop(clearText: false)
+        // Leave chip for a moment with text so user can re-Read, then hide.
+        // Actually hide and clear — re-drag to get chip again.
+        pendingReadText = nil
+        readPrompt?.hide()
         hud?.setInteractive(false)
         if phase == .reading {
             finishCycle()
@@ -408,8 +495,10 @@ final class AppState: ObservableObject {
         levelHistory = []
         currentLevel = 0
         pressTime = Date()
-        NSSound(named: "Pop")?.play()
+        controlIslandExpanded = false
+        FeedbackEngine.shared.startRecord()
         hud?.show()
+        hudRelayout()
 
         do {
             let (format, buffers) = try recorder.start()
@@ -441,6 +530,8 @@ final class AppState: ObservableObject {
         let duration = Date().timeIntervalSince(pressTime)
         phase = .transcribing
         recorder.stop()
+        FeedbackEngine.shared.stopRecord()
+        hudRelayout()
 
         Task {
             do {
@@ -477,7 +568,12 @@ final class AppState: ObservableObject {
 
                 volatileText = finalText
                 phase = .inserting
+                FeedbackEngine.shared.confirm()
                 inserter.insert(finalText + " ")
+                GrowthTrack.once("first_dictation")
+                if polishEnabled && finalText != cleaned {
+                    GrowthTrack.once("first_polish")
+                }
                 addToHistory(finalText, duration: duration)
                 dismissTask = Task {
                     try? await Task.sleep(for: .seconds(0.9))
@@ -498,20 +594,51 @@ final class AppState: ObservableObject {
         finishCycle()
     }
 
+    func toggleControlIsland() {
+        guard phase == .idle else { return }
+        controlIslandExpanded.toggle()
+        if controlIslandExpanded {
+            FeedbackEngine.shared.confirm()
+        } else {
+            FeedbackEngine.shared.tap()
+        }
+        hudRelayout()
+    }
+
+    func collapseControlIsland() {
+        guard controlIslandExpanded else { return }
+        controlIslandExpanded = false
+        FeedbackEngine.shared.tap()
+        hudRelayout()
+    }
+
+    func hudRelayout() {
+        hud?.relayout()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            hud?.relayout()
+            try? await Task.sleep(for: .milliseconds(220))
+            hud?.relayout()
+        }
+    }
+
     private func finishCycle() {
         phase = .idle
         volatileText = ""
         levelHistory = []
         currentLevel = 0
         sessionTask = nil
-        hud?.setInteractive(false)
+        controlIslandExpanded = false
+        hud?.setInteractive(true)
         // Stay visible as the minimized green pill (do not hide).
         hud?.show()
+        hudRelayout()
     }
 
     private func fail(_ message: String) {
         recorder.stop()
         phase = .error(SecurityPolicy.redactSecrets(message))
+        FeedbackEngine.shared.error()
         dismissTask = Task {
             try? await Task.sleep(for: .seconds(1.8))
             guard !Task.isCancelled else { return }
@@ -538,56 +665,37 @@ final class AppState: ObservableObject {
     // MARK: - Onboarding window
 
     func showOnboarding() {
-        if onboardingWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "Set Up Dictaste"
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: OnboardingView(appState: self))
-            window.center()
-            onboardingWindow = window
+        // Recreate when closed so @State (install/permission flow) starts fresh.
+        if onboardingWindow?.isVisible == false { onboardingWindow = nil }
+        GlassWindows.present(
+            existing: &onboardingWindow,
+            title: "Set Up Dictaste",
+            size: NSSize(width: 500, height: 540),
+            minSize: NSSize(width: 460, height: 400)
+        ) {
+            OnboardingView(appState: self)
         }
-        onboardingWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func showVocabulary() {
-        if vocabularyWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 480, height: 380),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "Custom Vocabulary"
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: VocabularyView())
-            window.center()
-            vocabularyWindow = window
+        GlassWindows.present(
+            existing: &vocabularyWindow,
+            title: "Custom Vocabulary",
+            size: NSSize(width: 520, height: 480),
+            minSize: NSSize(width: 400, height: 320)
+        ) {
+            VocabularyView()
         }
-        vocabularyWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func showAccount() {
-        if accountWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 480, height: 440),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "Account & AI Polish"
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: AccountView())
-            window.center()
-            accountWindow = window
+        GlassWindows.present(
+            existing: &accountWindow,
+            title: "Account & Settings",
+            size: NSSize(width: 560, height: 720),
+            minSize: NSSize(width: 440, height: 420)
+        ) {
+            AccountView()
         }
-        accountWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

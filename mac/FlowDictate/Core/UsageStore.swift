@@ -41,6 +41,11 @@ final class UsageStore: ObservableObject {
         return min(1, Double(wordsUsed) / Double(limit))
     }
 
+    var remaining: Int? {
+        guard let limit = wordsLimit else { return nil }
+        return max(0, limit - wordsUsed)
+    }
+
     var meterLabel: String {
         if plan == "dev" {
             return "Developer · unlimited BYO"
@@ -158,7 +163,8 @@ final class UsageStore: ObservableObject {
     private func notifyOnce(key: String, title: String, body: String) {
         if UserDefaults.standard.bool(forKey: key) { return }
         UserDefaults.standard.set(true, forKey: key)
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = title
@@ -168,7 +174,7 @@ final class UsageStore: ObservableObject {
                 content: content,
                 trigger: nil
             )
-            UNUserNotificationCenter.current().add(req)
+            center.add(req)
         }
     }
 }

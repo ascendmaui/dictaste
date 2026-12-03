@@ -2,11 +2,18 @@ name: FlowDictate
 options:
   bundleIdPrefix: com.johnmatveyev
   createIntermediateGroups: true
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: "2.6.4"
 targets:
   FlowDictate:
     type: application
     platform: macOS
     deploymentTarget: "13.0"
+    dependencies:
+      - package: Sparkle
+        product: Sparkle
     sources:
       - path: FlowDictate
         excludes:
@@ -27,6 +34,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_VERSION: "5.0"
         MACOSX_DEPLOYMENT_TARGET: "13.0"
+        OTHER_LDFLAGS: "$(inherited) -framework IOKit"
         # Universal by default; CI/scripts can build ARCHS=arm64 or x86_64 alone.
         ARCHS: "arm64 x86_64"
         ONLY_ACTIVE_ARCH: NO

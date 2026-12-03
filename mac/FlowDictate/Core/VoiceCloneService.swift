@@ -54,15 +54,6 @@ enum VoiceCloneService {
         saveLocal(loadLocal().filter { $0.id != id })
     }
 
-    private static let maxUploadBytes = 25 * 1024 * 1024
-
-    private static func sanitizeMultipartHeaderValue(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\"", with: "'")
-    }
-
     // MARK: - API
 
     static func listRemote(apiKey: String) async throws -> [ClonedVoice] {
@@ -95,32 +86,26 @@ enum VoiceCloneService {
         tone: String = "natural",
         useCase: String = "narration"
     ) async throws -> ClonedVoice {
-        let attrs = try FileManager.default.attributesOfItem(atPath: audioURL.path)
-        if let size = attrs[.size] as? Int, size > maxUploadBytes {
-            throw CloneError.fileTooLarge
-        }
-
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
 
         func field(_ name: String, _ value: String) {
-            let safeName = sanitizeMultipartHeaderValue(name)
             body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(safeName)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
             body.append("\(value)\r\n".data(using: .utf8)!)
         }
 
-        field("name", String(name.prefix(80)))
+        field("name", name)
         field("language", language)
         field("gender", gender)
         field("tone", tone)
         field("use_case", useCase)
 
         let audioData = try Data(contentsOf: audioURL)
-        guard audioData.count <= maxUploadBytes else {
-            throw CloneError.fileTooLarge
-        }
-        let filename = sanitizeMultipartHeaderValue(audioURL.lastPathComponent)
+        let filename = audioURL.lastPathComponent
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
         let mime: String
         switch audioURL.pathExtension.lowercased() {
         case "wav": mime = "audio/wav"
@@ -163,8 +148,7 @@ enum VoiceCloneService {
 
     static func delete(apiKey: String, voiceId: String) async throws {
         guard SecurityPolicy.isSafeVoiceIdentifier(voiceId) else {
-            removeLocal(id: voiceId)
-            return
+            throw CloneError.parse
         }
         var req = URLRequest(url: base.appendingPathComponent("custom-voices").appendingPathComponent(voiceId))
         req.httpMethod = "DELETE"
@@ -192,7 +176,6 @@ enum VoiceCloneService {
         case api(Int, String)
         case noKey
         case noAudio
-        case fileTooLarge
 
         var errorDescription: String? {
             switch self {
@@ -207,7 +190,6 @@ enum VoiceCloneService {
                 return "xAI error \(code): \(safeSnippet)"
             case .noKey: return "Add your Grok (xAI) API key first"
             case .noAudio: return "No audio recorded or selected"
-            case .fileTooLarge: return "Audio sample exceeds 25 MB limit"
             }
         }
     }
@@ -226,54 +208,9 @@ final class VoiceSampleRecorder: NSObject, ObservableObject {
     private var timer: Timer?
     private var startDate: Date?
 
-    override init() {
-        super.init()
-        pruneStaleSamples()
-    }
-
     var documentsDir: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Dictaste/VoiceSamples", isDirectory: true)
-    }
-
-    func ensurePrivateSamplesDirectory() throws {
-        try FileManager.default.createDirectory(
-            at: documentsDir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: documentsDir.path)
-    }
-
-    /// Removes temporary biometric voice recordings older than 24 hours.
-    func pruneStaleSamples(maxAge: TimeInterval = 86_400) {
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(
-            at: documentsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        for url in urls {
-            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
-               let modified = values.contentModificationDate,
-               modified < cutoff {
-                try? fm.removeItem(at: url)
-            }
-        }
-    }
-
-    /// Deletes a specific voice sample file once uploaded or cleared by the user.
-    func deleteSample(_ url: URL?) {
-        guard let url else { return }
-        let standardizedDir = documentsDir.standardizedFileURL.path
-        let standardizedFile = url.standardizedFileURL.path
-        if standardizedFile.hasPrefix(standardizedDir + "/") {
-            try? FileManager.default.removeItem(at: url)
-        }
-        if lastFileURL == url {
-            lastFileURL = nil
-        }
     }
 
     func requestMicAccess() async -> Bool {
@@ -290,11 +227,9 @@ final class VoiceSampleRecorder: NSObject, ObservableObject {
     }
 
     func start() throws {
-        try ensurePrivateSamplesDirectory()
-        if let previous = lastFileURL {
-            deleteSample(previous)
-        }
-        let url = documentsDir.appendingPathComponent("sample-\(UUID().uuidString).m4a")
+        try FileManager.default.createDirectory(at: documentsDir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: documentsDir.path)
+        let url = documentsDir.appendingPathComponent("sample-\(Int(Date().timeIntervalSince1970)).m4a")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 24_000,

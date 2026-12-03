@@ -8,43 +8,50 @@ struct VocabularyView: View {
     @State private var saved = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Custom Vocabulary")
-                    .font(.title2.bold())
+                    .font(.system(.title2, design: .rounded).bold())
                 Text("One correction per line: mishear => correct. Only add words the engine consistently gets wrong — common words are risky to auto-replace.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 220)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .dictasteGlass(cornerRadius: 16, tint: Color.white, glow: Color.white.opacity(0.15), interactive: false)
 
             HStack {
                 Button("Reset to Default") {
+                    FeedbackEngine.shared.tap()
                     text = VocabularyCorrector.defaultRulesText
                 }
+                .dictasteGlassButton()
                 Spacer()
                 if saved {
-                    Text("Saved").font(.caption).foregroundStyle(.secondary)
+                    Text("Saved")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DictasteTheme.lime)
+                        .transition(.opacity.combined(with: .scale))
                 }
                 Button("Save") {
                     VocabularyCorrector.rulesText = text
                     saved = true
+                    FeedbackEngine.shared.confirm()
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
                         saved = false
                     }
                 }
+                .dictasteProminentButton()
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
-        .frame(width: 480, height: 380)
+        .padding(22)
+        .frame(minWidth: 400, minHeight: 320)
+        .animation(DictasteTheme.snappy, value: saved)
     }
 }

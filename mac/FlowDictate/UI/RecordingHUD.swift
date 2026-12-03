@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Floating bottom-center HUD. Idle = compact green-glow pill; active = expanded bar.
-/// Non-activating so the target app keeps keyboard focus.
+/// Floating bottom-center HUD. Idle = compact green-glow pill; click expands a control island.
+/// Non-activating so the target app keeps keyboard focus (except idle/reader clicks).
 @MainActor
 final class HUDController {
     private var panel: NSPanel?
@@ -14,9 +14,8 @@ final class HUDController {
 
     func show() {
         if panel == nil {
-            // Room for expanded state; content is clear outside the pill.
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 160),
+                contentRect: NSRect(x: 0, y: 0, width: 96, height: 52),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -26,23 +25,42 @@ final class HUDController {
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = false
-            panel.ignoresMouseEvents = true
+            panel.ignoresMouseEvents = false
             panel.isReleasedWhenClosed = false
             panel.appearance = NSAppearance(named: .darkAqua)
-            panel.contentView = NSHostingView(rootView: HUDView(appState: appState))
+            let hosting = ClearHostingView(rootView: HUDView(appState: appState))
+            hosting.wantsLayer = true
+            hosting.layer?.isOpaque = false
+            hosting.layer?.backgroundColor = NSColor.clear.cgColor
+            panel.contentView = hosting
             self.panel = panel
         }
-        position()
+        relayout()
         panel?.orderFrontRegardless()
     }
 
-    /// Enable mouse for Flow Read controls (play/pause/stop).
     func setInteractive(_ on: Bool) {
         panel?.ignoresMouseEvents = !on
     }
 
     func hide() {
         panel?.orderOut(nil)
+    }
+
+    func relayout() {
+        guard let panel else { return }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        var size = panel.contentView?.fittingSize ?? panel.frame.size
+        size.width = max(72, min(size.width, 560))
+        size.height = max(40, min(size.height, 280))
+        panel.setContentSize(size)
+        position()
+        switch appState.phase {
+        case .idle, .reading:
+            panel.ignoresMouseEvents = false
+        default:
+            panel.ignoresMouseEvents = true
+        }
     }
 
     private func position() {
@@ -56,50 +74,33 @@ final class HUDController {
     }
 }
 
-private extension Color {
-    static let recRed = Color(red: 1.0, green: 0.35, blue: 0.37)
-    static let recRedDeep = Color(red: 0.78, green: 0.12, blue: 0.24)
-    static let readyGreen = Color(red: 0.24, green: 0.89, blue: 0.42)
-    static let readyGreenDeep = Color(red: 0.06, green: 0.55, blue: 0.30)
-    static let glass = Color(red: 0.04, green: 0.07, blue: 0.06)
-}
-
-private let recordGradient = LinearGradient(
-    colors: [.recRed, .recRedDeep],
-    startPoint: .topLeading,
-    endPoint: .bottomTrailing
-)
-
-private let readyGradient = LinearGradient(
-    colors: [.readyGreen, .readyGreenDeep],
-    startPoint: .topLeading,
-    endPoint: .bottomTrailing
-)
-
-private let pillShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-private let miniPillShape = Capsule(style: .continuous)
-
 struct HUDView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject private var reader: FlowReader
+    @ObservedObject private var ambient = AmbientLight.shared
+
+    init(appState: AppState) {
+        self.appState = appState
+        self._reader = ObservedObject(wrappedValue: appState.flowReader)
+    }
 
     private var isExpanded: Bool {
         switch appState.phase {
-        case .idle: return false
+        case .idle: return appState.controlIslandExpanded
         default: return true
         }
     }
 
     private var isReading: Bool { appState.phase == .reading }
 
-    /// Accent border glow ships with phase: red / green / orange / blue (read).
     private var accentGlow: Color {
         switch appState.phase {
-        case .recording: return .recRed
+        case .recording: return DictasteTheme.recRed
         case .transcribing: return Color.white.opacity(0.55)
-        case .polishing, .inserting: return .readyGreen
-        case .reading: return Color(red: 0.45, green: 0.75, blue: 1.0)
+        case .polishing, .inserting: return DictasteTheme.readyGreen
+        case .reading: return DictasteTheme.readBlue
         case .error: return .orange
-        case .idle: return .readyGreen
+        case .idle: return DictasteTheme.lime
         }
     }
 
@@ -120,55 +121,180 @@ struct HUDView: View {
         case .error:
             return "Try again"
         case .idle:
-            return "Hold fn 🌐"
+            return appState.controlIslandExpanded ? "Click to minimize" : "Hold fn 🌐 · click to expand"
         }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            Group {
-                if isReading {
-                    readerBar
-                        .transition(.asymmetric(
-                            insertion: .scale(scale: 0.55, anchor: .bottom)
-                                .combined(with: .opacity),
-                            removal: .scale(scale: 0.55, anchor: .bottom)
-                                .combined(with: .opacity)
-                        ))
-                } else if isExpanded {
-                    expandedBar
-                        .transition(.asymmetric(
-                            insertion: .scale(scale: 0.55, anchor: .bottom)
-                                .combined(with: .opacity),
-                            removal: .scale(scale: 0.55, anchor: .bottom)
-                                .combined(with: .opacity)
-                        ))
-                } else {
-                    miniPill
-                        .transition(.asymmetric(
-                            insertion: .scale(scale: 1.35, anchor: .bottom)
-                                .combined(with: .opacity),
-                            removal: .scale(scale: 0.6, anchor: .bottom)
-                                .combined(with: .opacity)
-                        ))
+        Group {
+            if isReading {
+                readerBar
+                    .transition(islandTransition)
+            } else if appState.phase == .idle && appState.controlIslandExpanded {
+                controlIsland
+                    .transition(islandTransition)
+            } else if isExpanded {
+                expandedBar
+                    .transition(islandTransition)
+            } else {
+                miniPill
+                    .transition(
+                        .asymmetric(
+                            insertion: .scale(scale: 1.35, anchor: .bottom).combined(with: .opacity),
+                            removal: .scale(scale: 0.6, anchor: .bottom).combined(with: .opacity)
+                        )
+                    )
+            }
+        }
+        .animation(DictasteTheme.island, value: isExpanded)
+        .animation(DictasteTheme.snappy, value: appState.phase)
+        .animation(DictasteTheme.island, value: appState.controlIslandExpanded)
+        .padding(10)
+        .opacity(ambient.surfaceOpacity)
+        .onChange(of: appState.phase) { _ in appState.hudRelayout() }
+        .onChange(of: appState.controlIslandExpanded) { _ in appState.hudRelayout() }
+        .modifier(HUDSensory(phase: appState.phase))
+    }
+
+    private var islandTransition: AnyTransition {
+        .asymmetric(
+            insertion: .scale(scale: 0.55, anchor: .bottom).combined(with: .opacity),
+            removal: .scale(scale: 0.55, anchor: .bottom).combined(with: .opacity)
+        )
+    }
+
+    // MARK: - Mini idle pill
+
+    private var miniPill: some View {
+        Button {
+            appState.toggleControlIsland()
+        } label: {
+            HStack(spacing: 7) {
+                ZStack {
+                    Circle()
+                        .fill(DictasteTheme.lime.opacity(0.35 * ambient.glowBoost))
+                        .frame(width: 14, height: 14)
+                        .blur(radius: 3)
+                    Circle()
+                        .fill(DictasteTheme.limeGradient)
+                        .frame(width: 8, height: 8)
+                        .shadow(color: DictasteTheme.lime.opacity(0.9 * ambient.glowBoost), radius: 4)
+                }
+                Image(systemName: "waveform")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DictasteTheme.lime.opacity(0.95))
+                    .symbolRenderingMode(.hierarchical)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .dictasteGlassCapsule(tint: DictasteTheme.lime, glow: DictasteTheme.lime)
+        }
+        .buttonStyle(.plain)
+        .modifier(IdleGreenPulse())
+        .help("Dictaste — click to expand, hold fn to dictate")
+        .onHover { hovering in
+            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .accessibilityLabel("Dictaste ready. Click to expand.")
+    }
+
+    // MARK: - Click-expanded control island
+
+    private var controlIsland: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(DictasteTheme.limeGradient)
+                        .shadow(color: DictasteTheme.lime.opacity(0.5 * ambient.glowBoost), radius: 8)
+                    Image(systemName: "waveform")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(DictasteTheme.ink)
+                }
+                .frame(width: 32, height: 32)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Dictaste")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text("Hold fn 🌐 to dictate")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                Spacer(minLength: 8)
+                Text(appState.modelReady ? "Ready" : "Preparing")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(appState.modelReady ? DictasteTheme.lime : .orange)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill((appState.modelReady ? DictasteTheme.lime : Color.orange).opacity(0.16)))
+            }
+
+            HStack(spacing: 8) {
+                islandChip(title: "Read", system: "speaker.wave.2.fill") {
+                    appState.collapseControlIsland()
+                    appState.startFlowReadFromSelection()
+                }
+                islandChip(
+                    title: "Polish",
+                    system: "sparkles",
+                    lit: appState.polishEnabled
+                ) {
+                    appState.polishEnabled.toggle()
+                    FeedbackEngine.shared.toggle()
+                }
+                islandChip(title: "Setup", system: "gearshape.fill") {
+                    appState.collapseControlIsland()
+                    appState.showAccount()
+                }
+                islandChip(title: "Min", system: "minus") {
+                    appState.collapseControlIsland()
                 }
             }
-            .animation(.spring(response: 0.38, dampingFraction: 0.78), value: isExpanded)
-            .animation(.easeInOut(duration: 0.2), value: appState.phase)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: 428)
+        .dictasteGlass(cornerRadius: 26, tint: DictasteTheme.lime, glow: DictasteTheme.lime)
+        .onTapGesture(count: 2) {
+            appState.collapseControlIsland()
+        }
+    }
+
+    private func islandChip(title: String, system: String, lit: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: system)
+                    .font(.system(size: 10, weight: .bold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .foregroundStyle(lit ? DictasteTheme.ink : .white.opacity(0.92))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(lit ? DictasteTheme.lime.opacity(0.92) : Color.white.opacity(0.10))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(lit ? 0.0 : 0.22), lineWidth: 0.8)
+                    }
+                    .shadow(color: lit ? DictasteTheme.lime.opacity(0.45) : .clear, radius: 6)
+            }
+        }
+        .buttonStyle(PressableRowStyle())
     }
 
     // MARK: - Flow Read bar
 
     private var readerBar: some View {
-        let reader = appState.flowReader
-        return VStack(spacing: 6) {
+        VStack(spacing: 6) {
             HStack(spacing: 10) {
-                // Play / pause
                 Button {
+                    FeedbackEngine.shared.tap()
                     switch reader.state {
                     case .playing: reader.pause()
                     case .paused: reader.resume()
@@ -178,16 +304,9 @@ struct HUDView: View {
                 } label: {
                     ZStack {
                         Circle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.45, green: 0.75, blue: 1.0),
-                                             Color(red: 0.2, green: 0.45, blue: 0.95)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
+                            .fill(DictasteTheme.readGradient)
                             .frame(width: 32, height: 32)
-                            .shadow(color: Color(red: 0.3, green: 0.6, blue: 1).opacity(0.45), radius: 8)
+                            .shadow(color: DictasteTheme.readBlue.opacity(0.5 * ambient.glowBoost), radius: 8)
                         if case .loading = reader.state {
                             ProgressView().controlSize(.mini).tint(.white)
                         } else {
@@ -197,8 +316,9 @@ struct HUDView: View {
                                 .offset(x: reader.state == .playing ? 0 : 1)
                         }
                     }
+                    .scaleEffect(1)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableRowStyle())
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -210,20 +330,13 @@ struct HUDView: View {
                             .font(.system(size: 10, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.45))
                     }
-                    // Progress
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.white.opacity(0.1))
                             Capsule()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color(red: 0.45, green: 0.8, blue: 1),
-                                                 Color(red: 0.25, green: 0.5, blue: 1)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
+                                .fill(DictasteTheme.readGradient)
                                 .frame(width: max(4, geo.size.width * reader.progress))
+                                .shadow(color: DictasteTheme.readBlue.opacity(0.5), radius: 3)
                         }
                     }
                     .frame(height: 4)
@@ -235,115 +348,20 @@ struct HUDView: View {
                 }
                 .frame(maxWidth: 300, alignment: .leading)
 
-                Button {
+                GlassIconButton(systemName: "xmark", tint: Color(white: 0.42), size: 28) {
                     appState.stopFlowRead()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .frame(width: 28, height: 28)
-                        .background(Circle().fill(Color.white.opacity(0.1)))
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(width: 420)
-            .background {
-                ZStack {
-                    pillShape.fill(.ultraThinMaterial)
-                    pillShape.fill(
-                        LinearGradient(
-                            colors: [Color.glass.opacity(0.8), Color.glass.opacity(0.94)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                }
-            }
-            .overlay(
-                pillShape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            accentGlow.opacity(0.7),
-                            accentGlow.opacity(0.25),
-                            accentGlow.opacity(0.5),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.25
-                )
-            )
-            .clipShape(pillShape)
-            .shadow(color: accentGlow.opacity(0.35), radius: 14, y: 0)
-            .shadow(color: .black.opacity(0.5), radius: 16, y: 8)
+            .dictasteGlass(cornerRadius: 22, tint: DictasteTheme.readBlue, glow: DictasteTheme.readBlue)
 
             Text(helpText)
                 .font(.system(size: 10.5, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.55))
                 .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-    }
-
-    // MARK: - Mini idle pill
-
-    private var miniPill: some View {
-        HStack(spacing: 7) {
-            // Soft pulsing green core
-            ZStack {
-                Circle()
-                    .fill(Color.readyGreen.opacity(0.35))
-                    .frame(width: 14, height: 14)
-                    .blur(radius: 3)
-                Circle()
-                    .fill(readyGradient)
-                    .frame(width: 8, height: 8)
-                    .shadow(color: .readyGreen.opacity(0.9), radius: 4)
-            }
-            Image(systemName: "waveform")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Color.readyGreen.opacity(0.95))
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background {
-            ZStack {
-                miniPillShape.fill(.ultraThinMaterial)
-                miniPillShape.fill(Color.glass.opacity(0.88))
-                miniPillShape.fill(
-                    LinearGradient(
-                        colors: [
-                            Color.readyGreen.opacity(0.12),
-                            Color.clear,
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-            }
-        }
-        .overlay(
-            miniPillShape.strokeBorder(
-                LinearGradient(
-                    colors: [
-                        Color.readyGreen.opacity(0.85),
-                        Color.readyGreen.opacity(0.35),
-                        Color.readyGreen.opacity(0.65),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 1.2
-            )
-        )
-        .clipShape(miniPillShape)
-        .shadow(color: .readyGreen.opacity(0.55), radius: 10, y: 0)
-        .shadow(color: .readyGreen.opacity(0.28), radius: 18, y: 0)
-        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
-        .modifier(IdleGreenPulse())
     }
 
     // MARK: - Expanded active bar
@@ -361,57 +379,13 @@ struct HUDView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(width: 370)
-            .background {
-                ZStack {
-                    pillShape.fill(.ultraThinMaterial)
-                    pillShape.fill(
-                        LinearGradient(
-                            colors: [
-                                Color.glass.opacity(0.8),
-                                Color.glass.opacity(0.94),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    pillShape.fill(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .white.opacity(0.1), location: 0),
-                                .init(color: .white.opacity(0.02), location: 0.45),
-                                .init(color: .clear, location: 1),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                }
-            }
-            .overlay(
-                pillShape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            accentGlow.opacity(0.65),
-                            accentGlow.opacity(0.2),
-                            accentGlow.opacity(0.4),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.25
-                )
-            )
-            .clipShape(pillShape)
-            .shadow(color: accentGlow.opacity(0.28), radius: 12, y: 0)
-            .shadow(color: .black.opacity(0.5), radius: 16, y: 8)
+            .dictasteGlass(cornerRadius: 22, tint: accentGlow, glow: accentGlow, interactive: false)
 
             Text(helpText)
                 .font(.system(size: 10.5, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.55))
                 .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
     }
 
     @ViewBuilder
@@ -431,21 +405,23 @@ struct HUDView: View {
         case .polishing:
             ZStack {
                 Circle()
-                    .fill(readyGradient)
-                    .shadow(color: .readyGreen.opacity(0.4), radius: 6)
+                    .fill(DictasteTheme.readyGradient)
+                    .shadow(color: DictasteTheme.readyGreen.opacity(0.4), radius: 6)
                 Image(systemName: "sparkles")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
             }
+            .modifier(BounceIfAvailable(trigger: true))
         case .inserting:
             ZStack {
                 Circle()
-                    .fill(readyGradient)
-                    .shadow(color: .readyGreen.opacity(0.35), radius: 6)
+                    .fill(DictasteTheme.readyGradient)
+                    .shadow(color: DictasteTheme.readyGreen.opacity(0.35), radius: 6)
                 Image(systemName: "checkmark")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(.white)
             }
+            .modifier(BounceIfAvailable(trigger: true))
         case .error:
             ZStack {
                 Circle().fill(Color.orange.opacity(0.9))
@@ -483,7 +459,7 @@ struct HUDView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("AI polishing…")
                     .fontWeight(.semibold)
-                    .foregroundStyle(readyGradient)
+                    .foregroundStyle(DictasteTheme.readyGradient)
                 PolishProgressBar()
             }
         case .inserting:
@@ -496,7 +472,40 @@ struct HUDView: View {
     }
 }
 
-/// Gentle green glow pulse while idle.
+private struct HUDSensory: ViewModifier {
+    var phase: AppState.Phase
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.sensoryFeedback(.impact(flexibility: .solid, intensity: 0.7), trigger: phase)
+        } else {
+            content
+        }
+    }
+}
+
+private struct BounceIfAvailable: ViewModifier {
+    var trigger: Bool
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.symbolEffect(.bounce, value: trigger)
+        } else {
+            content
+        }
+    }
+}
+
+private struct PressableRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .brightness(configuration.isPressed ? 0.08 : 0)
+            .animation(DictasteTheme.press, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { FeedbackEngine.shared.tap() }
+            }
+    }
+}
+
 private struct IdleGreenPulse: ViewModifier {
     @State private var pulse = false
 
@@ -518,19 +527,31 @@ struct MicOrbView: View {
     var body: some View {
         ZStack {
             Circle()
-                .stroke(recordGradient.opacity(0.55), lineWidth: 1.5)
+                .stroke(DictasteTheme.recordGradient.opacity(0.55), lineWidth: 1.5)
                 .scaleEffect(1 + CGFloat(level) * 0.45)
                 .opacity(0.85 - Double(level) * 0.55)
             Circle()
-                .fill(recordGradient)
+                .fill(DictasteTheme.recordGradient)
                 .scaleEffect(1 + CGFloat(level) * 0.1)
-                .shadow(color: .recRed.opacity(0.4 + Double(level) * 0.4),
+                .shadow(color: DictasteTheme.recRed.opacity(0.4 + Double(level) * 0.4),
                         radius: 5 + CGFloat(level) * 8)
             Image(systemName: "mic.fill")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
+                .modifier(MicPulse(active: true))
         }
         .animation(.spring(response: 0.2, dampingFraction: 0.65), value: level)
+    }
+}
+
+private struct MicPulse: ViewModifier {
+    var active: Bool
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.symbolEffect(.variableColor.iterative, isActive: active)
+        } else {
+            content
+        }
     }
 }
 
@@ -543,7 +564,7 @@ struct WaveformView: View {
         HStack(spacing: 1.5) {
             ForEach(0..<barCount, id: \.self) { index in
                 Capsule()
-                    .fill(live ? AnyShapeStyle(recordGradient) : AnyShapeStyle(readyGradient))
+                    .fill(live ? AnyShapeStyle(DictasteTheme.recordGradient) : AnyShapeStyle(DictasteTheme.readyGradient))
                     .frame(width: 2.5, height: max(3, CGFloat(value(at: index)) * 22))
                     .opacity(0.45 + 0.55 * Double(index) / Double(barCount))
             }
@@ -568,10 +589,10 @@ struct PolishProgressBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.08))
                 Capsule()
-                    .fill(readyGradient)
+                    .fill(DictasteTheme.readyGradient)
                     .frame(width: geo.size.width * 0.4)
                     .offset(x: phase * (geo.size.width * 0.6))
-                    .shadow(color: .readyGreen.opacity(0.45), radius: 4)
+                    .shadow(color: DictasteTheme.readyGreen.opacity(0.45), radius: 4)
             }
         }
         .frame(height: 3)

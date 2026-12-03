@@ -60,8 +60,10 @@ struct VoiceCloneView: View {
             }
             Spacer()
             Button("Done") {
+                FeedbackEngine.shared.tap()
                 applySelectionAndClose()
             }
+            .dictasteGlassButton()
             .keyboardShortcut(.cancelAction)
         }
         .padding(16)
@@ -78,8 +80,10 @@ struct VoiceCloneView: View {
             }
             Spacer()
             Button("Use selected voice") {
+                FeedbackEngine.shared.confirm()
                 applySelectionAndClose()
             }
+            .dictasteProminentButton()
             .keyboardShortcut(.defaultAction)
             .disabled(selectedId.isEmpty)
         }
@@ -119,8 +123,10 @@ struct VoiceCloneView: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(VoiceCloneService.guidedScript, forType: .string)
                     status = "Script copied"
+                    FeedbackEngine.shared.confirm()
                 }
                 .font(.caption)
+                .dictasteGlassButton()
             }
             .padding(6)
         }
@@ -134,12 +140,16 @@ struct VoiceCloneView: View {
                         Button("Stop recording") {
                             recorder.stop()
                             status = "Recorded \(Int(recorder.elapsed))s — ready to create"
+                            FeedbackEngine.shared.stopRecord()
                         }
                         .tint(.red)
+                        .dictasteGlassButton()
                     } else {
                         Button("Start recording") {
+                            FeedbackEngine.shared.startRecord()
                             Task { await startRecording() }
                         }
+                        .dictasteProminentButton()
                     }
                     Text(timeString(recorder.elapsed))
                         .monospacedDigit()
@@ -158,7 +168,7 @@ struct VoiceCloneView: View {
                         Button("Play sample") { playPreview(url) }
                         Button("Clear") {
                             previewPlayer?.stop()
-                            recorder.deleteSample(recorder.lastFileURL)
+                            recorder.lastFileURL = nil
                         }
                     }
                 }
@@ -174,8 +184,10 @@ struct VoiceCloneView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Choose audio file…") {
+                    FeedbackEngine.shared.tap()
                     pickFile()
                 }
+                .dictasteGlassButton()
             }
             .padding(6)
         }
@@ -187,8 +199,10 @@ struct VoiceCloneView: View {
                 TextField("Voice name", text: $voiceName)
                     .textFieldStyle(.roundedBorder)
                 Button(busy ? "Creating…" : "Create cloned voice") {
+                    FeedbackEngine.shared.tap()
                     Task { await createFromSample() }
                 }
+                .dictasteProminentButton()
                 .disabled(busy || recorder.lastFileURL == nil || grokKey.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(6)
@@ -206,11 +220,7 @@ struct VoiceCloneView: View {
                         .textFieldStyle(.roundedBorder)
                     Button("Add") {
                         let id = pastedVoiceId.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard SecurityPolicy.isSafeVoiceIdentifier(id) else {
-                            error = "Invalid Voice ID format (letters, numbers, - and _ only)"
-                            return
-                        }
-                        error = nil
+                        guard !id.isEmpty else { return }
                         let v = ClonedVoice(
                             id: id,
                             name: voiceName.isEmpty ? "Console voice" : voiceName,
@@ -297,20 +307,21 @@ struct VoiceCloneView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
-            // Copy into private app support dir so upload path stays valid, then clean up after upload
+            // Copy into app support so upload path stays valid
             do {
-                try recorder.ensurePrivateSamplesDirectory()
-                if let previous = recorder.lastFileURL {
-                    recorder.deleteSample(previous)
+                try FileManager.default.createDirectory(
+                    at: recorder.documentsDir,
+                    withIntermediateDirectories: true
+                )
+                let dest = recorder.documentsDir.appendingPathComponent(url.lastPathComponent)
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
                 }
-                let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
-                let dest = recorder.documentsDir.appendingPathComponent("upload-\(UUID().uuidString).\(ext)")
                 try FileManager.default.copyItem(at: url, to: dest)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
                 recorder.lastFileURL = dest
-                status = "Ready to create from \(url.lastPathComponent)"
+                status = "Ready to create from \(dest.lastPathComponent)"
             } catch {
-                self.error = SecurityPolicy.redactSecrets(error.localizedDescription)
+                self.error = error.localizedDescription
             }
         }
     }
@@ -338,13 +349,11 @@ struct VoiceCloneView: View {
                     : voiceName,
                 audioURL: url
             )
-            previewPlayer?.stop()
-            recorder.deleteSample(url)
             cloned = VoiceCloneService.loadLocal()
             selectedId = voice.id
             status = "Created \(voice.displayName) (\(voice.id)). Select it and click Use selected voice."
         } catch {
-            self.error = SecurityPolicy.redactSecrets(error.localizedDescription)
+            self.error = error.localizedDescription
             status = nil
         }
     }

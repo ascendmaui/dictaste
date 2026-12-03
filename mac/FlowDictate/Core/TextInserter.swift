@@ -22,7 +22,6 @@ final class TextInserter {
 
         if postCommandV() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                // Only restore if nothing else touched the clipboard during the paste delay.
                 guard pasteboard.changeCount == expectedChangeCount else { return }
                 self.restore(pasteboard, items: saved)
             }

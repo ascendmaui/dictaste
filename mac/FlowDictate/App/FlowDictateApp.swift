@@ -11,8 +11,13 @@ enum Entry {
         } else if CommandLine.arguments.contains("--polish-text") {
             runPolishMode()
         } else if CommandLine.arguments.contains("--hud-preview") {
-            // Design mode: shows the HUD on a loop with simulated speech,
-            // no hotkeys/mic/agent. Runs alongside the real instance.
+            // Design mode: HUD loop with simulated speech. Never stack on a
+            // live Dictaste instance — that produces a double overlay.
+            let mine = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(
+                withBundleIdentifier: Bundle.main.bundleIdentifier ?? ""
+            ).filter { $0.processIdentifier != mine }
+            if !others.isEmpty { exit(1) }
             isHUDPreview = true
             FlowDictateApp.main()
         } else {
@@ -88,6 +93,12 @@ struct FlowDictateApp: App {
         } label: {
             Image(systemName: appDelegate.appState.phase == .idle
                   ? "waveform.circle.fill" : "waveform")
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(
+                    appDelegate.appState.phase == .recording
+                    ? DictasteTheme.recRed
+                    : DictasteTheme.lime
+                )
         }
         .menuBarExtraStyle(.window)
     }
@@ -102,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             appState.startHUDPreview()
         } else {
             appState.start()
+            AppUpdater.shared.start()
         }
     }
 }

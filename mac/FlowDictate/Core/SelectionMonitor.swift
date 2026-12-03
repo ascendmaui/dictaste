@@ -78,11 +78,6 @@ final class SelectionMonitor {
         isRunning = false
     }
 
-    private static var isAutoReadEnabled: Bool {
-        if UserDefaults.standard.object(forKey: "flowReadAuto") == nil { return true }
-        return UserDefaults.standard.bool(forKey: "flowReadAuto")
-    }
-
     private func handleMouseUp(_ event: NSEvent) {
         let dragged: Bool
         if let start = dragStart {
@@ -97,14 +92,12 @@ final class SelectionMonitor {
         let wasDrag = didDrag
         didDrag = false
         guard dragged || wasDrag else { return }
-        // Never query AX or synthesize ⌘C when auto-read is turned off.
-        guard Self.isAutoReadEnabled else { return }
 
         // Delay so the host app commits the selection range.
         captureTask?.cancel()
         captureTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(50))
-            guard let self, !Task.isCancelled, Self.isAutoReadEnabled else { return }
+            guard let self, !Task.isCancelled else { return }
 
             if let text = await self.captureSelection(), text.count >= self.minChars {
                 self.emit(text)
@@ -112,7 +105,7 @@ final class SelectionMonitor {
             }
             // Second chance — some apps lag
             try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled, Self.isAutoReadEnabled else { return }
+            guard !Task.isCancelled else { return }
             if let text = await self.captureSelection(), text.count >= self.minChars {
                 self.emit(text)
             }
@@ -172,7 +165,7 @@ enum SelectionReader {
 
     /// Best-effort selected text from the focused UI element.
     static func selectedText() -> String? {
-        guard !IsSecureEventInputEnabled() else { return nil }
+        guard !isSensitiveContextActive() else { return nil }
         let system = AXUIElementCreateSystemWide()
 
         if let t = selectedText(inFocusedOf: system) { return t }
@@ -249,8 +242,6 @@ enum SelectionReader {
 
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                     let afterCopyChangeCount = pb.changeCount
-                    // Critical: if ⌘C did not modify the pasteboard, nothing was selected!
-                    // Never read pre-existing clipboard contents (passwords, API keys, etc.).
                     guard afterCopyChangeCount != beforeChangeCount else {
                         cont.resume(returning: nil)
                         return

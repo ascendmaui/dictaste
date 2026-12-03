@@ -7,6 +7,7 @@ enum KeychainStore {
     enum Account: String, CaseIterable {
         case licenseKey = "proLicenseKey"
         case openAIKey = "openAIAPIKey"
+        case nvidiaKey = "nvidiaAPIKey"
         case geminiKey = "geminiAPIKey"
         case grokKey = "grokAPIKey"
     }
@@ -156,7 +157,7 @@ enum KeychainStore {
     }
 }
 
-/// Centralized URL allowlisting and secret-redaction helpers for the macOS client.
+/// Centralized URL allowlisting, prompt isolation, and secret-redaction helpers for macOS.
 enum SecurityPolicy {
     static let canonicalBaseURL = URL(string: "https://dictaste.com")!
     static let canonicalRepoURL = URL(string: "https://github.com/ascendmaui/dictaste")!
@@ -187,7 +188,6 @@ enum SecurityPolicy {
             return canonicalBaseURL
         }
 
-        // Auto-migrate stale Vercel preview domain to canonical production domain.
         if host == "dictaste.vercel.app" {
             UserDefaults.standard.set(canonicalBaseURL.absoluteString, forKey: "apiBaseURL")
             return canonicalBaseURL
@@ -208,23 +208,33 @@ enum SecurityPolicy {
         return components.url ?? canonicalBaseURL
     }
 
-    /// Validates an OpenAI model identifier so arbitrary control characters cannot be injected.
+    /// Validates an LLM model identifier so arbitrary control characters cannot be injected.
     static func validatedModelIdentifier(_ raw: String?, fallback: String) -> String {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
-              trimmed.count <= 64,
-              trimmed.range(of: #"^[A-Za-z0-9._:-]+$"#, options: .regularExpression) != nil
+              trimmed.count <= 120,
+              trimmed.range(of: #"^[A-Za-z0-9._:/-]+$"#, options: .regularExpression) != nil
         else {
             return fallback
         }
         return trimmed
     }
 
-    /// Validates a voice identifier before interpolating into URL paths.
+    /// Validates a voice identifier before interpolating into URL paths or payloads.
     static func isSafeVoiceIdentifier(_ id: String) -> Bool {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 80 else { return false }
-        return trimmed.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
+        return trimmed.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
+    }
+
+    /// Wraps raw speech inside `<transcript>` tags while neutralizing embedded tag breakouts.
+    static func wrapUntrustedTranscript(_ text: String) -> String {
+        let escaped = text.replacingOccurrences(
+            of: #"</?transcript\s*>"#,
+            with: "<\u{200B}transcript>",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        return "<transcript>\n\(escaped)\n</transcript>"
     }
 
     /// Scrubs API keys, bearer tokens, and query-string keys from error strings before display/logging.
@@ -233,10 +243,11 @@ enum SecurityPolicy {
         var out = message
         let patterns = [
             #"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"#,
-            #"sk-[A-Za-z0-9_-]{10,}"#,
-            #"xai-[A-Za-z0-9_-]{10,}"#,
-            #"AIza[A-Za-z0-9_-]{16,}"#,
-            #"(?:dt|fd)_(?:live|test)_[A-Za-z0-9_-]{8,}"#,
+            #"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{10,}"#,
+            #"\bxai-[A-Za-z0-9_-]{10,}"#,
+            #"\bnvapi-[A-Za-z0-9_-]{10,}"#,
+            #"\bAIza[A-Za-z0-9_-]{16,}"#,
+            #"\b(?:dt|fd)_(?:live|test|dev)_[A-Za-z0-9_-]{8,}"#,
             #"(?i)([?&](?:api_?)?key=)[^&\s]+"#,
         ]
         for (idx, pattern) in patterns.enumerated() {

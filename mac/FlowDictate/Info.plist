@@ -32,6 +32,16 @@
 	<string>Dictaste needs the microphone to hear your dictation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Dictaste transcribes your speech on-device to type for you.</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/ascendmaui/dictaste/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>g410D4m6gdKpDOhWaV0lOEhCP/G9j0yFLVU+TBFEsNM=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSAppTransportSecurity</key>
