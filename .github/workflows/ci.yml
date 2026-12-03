@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evals-and-windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Run polish & safety benchmark
+        run: node evals/polish-bench.mjs
+      - name: Run Windows client unit & security suite
+        run: node --test windows/test/*.test.mjs
+      - name: Run Windows MVP static verification
+        run: node windows/scripts/verify-mvp.mjs
+      - name: Run recursive self-improvement sentinel (local)
+        run: bash scripts/self-improve-loop.sh --local
+
+  universal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: universal
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: universal/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+
+  macos-lint:
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Validate Info.plist and entitlements
+        run: plutil -lint mac/FlowDictate/Info.plist mac/FlowDictate/FlowDictate.entitlements
+      - name: Parse Swift sources
+        run: swiftc -parse mac/FlowDictate/App/*.swift mac/FlowDictate/Core/*.swift mac/FlowDictate/UI/*.swift
+      - name: Generate Xcode project and build unsigned
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          cd mac
+          xcodegen generate
+          xcodebuild -project FlowDictate.xcodeproj -scheme FlowDictate -configuration Debug CODE_SIGNING_ALLOWED=NO build

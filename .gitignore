@@ -6,6 +6,8 @@
 node_modules/
 dist/
 build/
+*.xcodeproj/
+!*.xcodeproj/project.pbxproj
 .vercel/
 *.dmg
 *.zip
