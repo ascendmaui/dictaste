@@ -51,7 +51,7 @@ jobs:
       - run: pnpm build
 
   macos-lint:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -66,4 +66,4 @@ jobs:
           fi
           cd mac
           xcodegen generate
-          xcodebuild -project FlowDictate.xcodeproj -scheme FlowDictate -configuration Debug CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project FlowDictate.xcodeproj -scheme FlowDictate -configuration Debug -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
